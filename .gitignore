@@ -1,0 +1,25 @@
+# 构建产物
+bin/
+obj/
+*.exe
+*.exe.config
+*.pdb
+*.apk
+*.cache
+*.log
+
+# 本机专属备份（荣耀官方二进制/注册表导出），不上传
+/backup_honor_20261127/
+
+# 第三方 scrcpy 运行包（体积大，使用者自行准备）
+/scrcpy/
+
+# 上游 scrcpy 源码副本与本地编译输出（仓库仅保留定制说明与补丁）
+/scrcpy-src/scrcpy-5.0.1/
+/scrcpy-src/build-win64/
+/scrcpy-src/original/
+
+# 编辑器/系统杂项
+.vs/
+*.user
+Thumbs.db

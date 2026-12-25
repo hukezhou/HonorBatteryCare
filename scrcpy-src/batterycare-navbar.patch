@@ -1,0 +1,3565 @@
+diff --git a/app/meson.build b/app/meson.build
+index 1c2021a..fbd43da 100644
+--- a/app/meson.build
++++ b/app/meson.build
+@@ -4,6 +4,7 @@ src = [
+     'src/adb/adb_device.c',
+     'src/adb/adb_parser.c',
+     'src/adb/adb_tunnel.c',
++    'src/audio_output.c',
+     'src/audio_player.c',
+     'src/audio_regulator.c',
+     'src/cli.c',
+@@ -26,6 +27,7 @@ src = [
+     'src/keyboard_sdk.c',
+     'src/mouse_capture.c',
+     'src/mouse_sdk.c',
++    'src/nav_bar.c',
+     'src/opengl.c',
+     'src/options.c',
+     'src/packet_merger.c',
+@@ -36,6 +38,7 @@ src = [
+     'src/sdl_hints.c',
+     'src/server.c',
+     'src/texture.c',
++    'src/titlebar.c',
+     'src/version.c',
+     'src/video_regulator.c',
+     'src/hid/hid_gamepad.c',
+@@ -177,6 +180,9 @@ endif
+ if host_machine.system() == 'windows'
+     dependencies += cc.find_library('mingw32')
+     dependencies += cc.find_library('ws2_32')
++    dependencies += cc.find_library('user32')
++    dependencies += cc.find_library('gdi32')
++    dependencies += cc.find_library('dwmapi')
+ endif
+ 
+ check_functions = [
+diff --git a/app/src/audio_output.c b/app/src/audio_output.c
+new file mode 100644
+index 0000000..8b3189b
+--- /dev/null
++++ b/app/src/audio_output.c
+@@ -0,0 +1,405 @@
++#include "audio_output.h"
++
++#include <assert.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "events.h"
++#include "util/log.h"
++
++#ifdef _WIN32
++# include <winsock2.h>
++# include <windows.h>
++
++# include "util/command.h"
++# include "util/str.h"
++
++static void
++audio_output_on_terminated(void *userdata) {
++    (void) userdata;
++    sc_push_event(SC_EVENT_AUDIO_OUTPUT_CHANGED);
++}
++
++static HANDLE
++duplicate_std_handle_inheritable(DWORD std_handle_id) {
++    HANDLE source = GetStdHandle(std_handle_id);
++    if (!source || source == INVALID_HANDLE_VALUE) {
++        return NULL;
++    }
++    HANDLE dup = NULL;
++    if (!DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(),
++                         &dup, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
++        return NULL;
++    }
++    return dup;
++}
++
++static HANDLE
++open_nul_inheritable(bool write) {
++    SECURITY_ATTRIBUTES sa;
++    sa.nLength = sizeof(sa);
++    sa.lpSecurityDescriptor = NULL;
++    sa.bInheritHandle = TRUE;
++    DWORD access = write ? GENERIC_WRITE : GENERIC_READ;
++    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE;
++    return CreateFileW(L"NUL", access, share, &sa, OPEN_EXISTING,
++                       FILE_ATTRIBUTE_NORMAL, NULL);
++}
++
++static bool
++append_arg(const char **argv, int *count, const char *arg) {
++    if (*count >= 15 || !arg) {
++        return false;
++    }
++    argv[(*count)++] = arg;
++    argv[*count] = NULL;
++    return true;
++}
++
++static bool
++start_child(struct sc_audio_output *ao) {
++    assert(ao->managed);
++    assert(!ao->process);
++
++    if (!ao->exe_path || !ao->serial || !ao->serial[0]) {
++        LOGE("Audio output: missing scrcpy executable or device serial");
++        return false;
++    }
++
++    const char *argv[16];
++    int argc = 0;
++    argv[0] = NULL;
++    if (!append_arg(argv, &argc, ao->exe_path)
++            || !append_arg(argv, &argc, "--no-video")
++            || !append_arg(argv, &argc, "--no-window")
++            || !append_arg(argv, &argc, "--no-control")
++            || !append_arg(argv, &argc, "--audio-source=output")
++            || !append_arg(argv, &argc, "-s")
++            || !append_arg(argv, &argc, ao->serial)) {
++        LOGE("Audio output: could not prepare child command line");
++        return false;
++    }
++
++    char *cmd_utf8 = sc_command_serialize_windows(argv);
++    if (!cmd_utf8) {
++        LOG_OOM();
++        return false;
++    }
++    wchar_t *cmd = sc_str_to_wchars(cmd_utf8);
++    free(cmd_utf8);
++    if (!cmd) {
++        LOG_OOM();
++        return false;
++    }
++
++    HANDLE std_in = duplicate_std_handle_inheritable(STD_INPUT_HANDLE);
++    HANDLE std_out = duplicate_std_handle_inheritable(STD_OUTPUT_HANDLE);
++    HANDLE std_err = duplicate_std_handle_inheritable(STD_ERROR_HANDLE);
++    if (!std_in) {
++        std_in = open_nul_inheritable(false);
++    }
++    if (!std_out) {
++        std_out = open_nul_inheritable(true);
++    }
++    if (!std_err) {
++        std_err = open_nul_inheritable(true);
++    }
++
++    STARTUPINFOEXW si;
++    memset(&si, 0, sizeof(si));
++    si.StartupInfo.cb = sizeof(si);
++
++    HANDLE inherit_handles[3];
++    DWORD handle_count = 0;
++    if (std_in) {
++        inherit_handles[handle_count++] = std_in;
++    }
++    if (std_out) {
++        inherit_handles[handle_count++] = std_out;
++    }
++    if (std_err) {
++        inherit_handles[handle_count++] = std_err;
++    }
++
++    // Keep the child windowless while forwarding its output to the mirror's
++    // stdout/stderr, which BatteryCare records in scrcpy.log.
++    if (handle_count > 0) {
++        si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
++        si.StartupInfo.hStdInput = std_in;
++        si.StartupInfo.hStdOutput = std_out;
++        si.StartupInfo.hStdError = std_err;
++    }
++
++    LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
++    bool ok = true;
++    if (handle_count > 0) {
++        SIZE_T size;
++        ok = InitializeProcThreadAttributeList(NULL, 1, 0, &size)
++             || GetLastError() == ERROR_INSUFFICIENT_BUFFER;
++        if (!ok) {
++            LOGE("Audio output: could not query attribute list size: %lu",
++                 GetLastError());
++        } else {
++            attributes = (LPPROC_THREAD_ATTRIBUTE_LIST) malloc(size);
++            if (!attributes) {
++                LOG_OOM();
++                ok = false;
++            } else if (!InitializeProcThreadAttributeList(attributes, 1, 0,
++                                                          &size)) {
++                LOGE("Audio output: could not initialize attribute list: %lu",
++                     GetLastError());
++                free(attributes);
++                attributes = NULL;
++                ok = false;
++            } else if (!UpdateProcThreadAttribute(attributes, 0,
++                                                  PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
++                                                  inherit_handles,
++                                                  handle_count * sizeof(HANDLE),
++                                                  NULL, NULL)) {
++                LOGE("Audio output: could not set handle list: %lu",
++                     GetLastError());
++                DeleteProcThreadAttributeList(attributes);
++                free(attributes);
++                attributes = NULL;
++                ok = false;
++            } else {
++                si.lpAttributeList = attributes;
++            }
++        }
++    }
++
++    PROCESS_INFORMATION pi;
++    memset(&pi, 0, sizeof(pi));
++    DWORD create_error = 0;
++    if (ok) {
++        DWORD creation_flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
++        if (attributes) {
++            creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
++        }
++        ok = CreateProcessW(NULL, cmd, NULL, NULL, handle_count > 0,
++                            creation_flags, NULL, NULL, &si.StartupInfo, &pi);
++        if (!ok) {
++            create_error = GetLastError();
++        }
++    }
++
++    if (attributes) {
++        DeleteProcThreadAttributeList(attributes);
++        free(attributes);
++    }
++    free(cmd);
++    if (std_in) {
++        CloseHandle(std_in);
++    }
++    if (std_out) {
++        CloseHandle(std_out);
++    }
++    if (std_err) {
++        CloseHandle(std_err);
++    }
++
++    if (!ok) {
++        LOGE("Audio output: could not start hidden scrcpy child: %lu",
++             create_error);
++        return false;
++    }
++
++    if (ao->job
++            && !AssignProcessToJobObject(ao->job, pi.hProcess)) {
++        LOGW("Audio output: could not assign child to job object: %lu",
++             GetLastError());
++    }
++    if (ResumeThread(pi.hThread) == (DWORD) -1) {
++        LOGE("Audio output: could not resume hidden scrcpy child: %lu",
++             GetLastError());
++        TerminateProcess(pi.hProcess, 1);
++        WaitForSingleObject(pi.hProcess, 2000);
++        CloseHandle(pi.hThread);
++        CloseHandle(pi.hProcess);
++        return false;
++    }
++    CloseHandle(pi.hThread);
++
++    ao->process = pi.hProcess;
++
++    static const struct sc_process_listener listener = {
++        .on_terminated = audio_output_on_terminated,
++    };
++    if (sc_process_observer_init(&ao->observer, ao->process, &listener, ao)) {
++        ao->observer_active = true;
++    } else {
++        LOGW("Audio output: could not observe hidden scrcpy child");
++    }
++
++    LOGI("Audio output: playing on PC (hidden scrcpy pid %lu)",
++         GetProcessId(ao->process));
++    return true;
++}
++#endif
++
++bool
++sc_audio_output_init(struct sc_audio_output *ao, bool managed,
++                     const char *serial) {
++    memset(ao, 0, sizeof(*ao));
++    ao->managed = managed;
++#ifdef _WIN32
++    if (managed) {
++        if (serial && serial[0]) {
++            ao->serial = strdup(serial);
++            if (!ao->serial) {
++                LOG_OOM();
++                ao->managed = false;
++            }
++        } else {
++            LOGW("Audio output: no device serial available");
++            ao->managed = false;
++        }
++
++        if (ao->managed) {
++            wchar_t *wpath = (wchar_t *)
++                malloc(32768 * sizeof(wchar_t));
++            if (!wpath) {
++                LOG_OOM();
++                ao->managed = false;
++            } else {
++                DWORD len = GetModuleFileNameW(NULL, wpath, 32768);
++                if (len > 0 && len < 32768) {
++                    wpath[len] = L'\0';
++                    ao->exe_path = sc_str_from_wchars(wpath);
++                }
++                free(wpath);
++                if (!ao->exe_path) {
++                    LOGE("Audio output: could not resolve scrcpy path");
++                    ao->managed = false;
++                }
++            }
++        }
++
++        if (ao->managed) {
++            ao->job = CreateJobObjectW(NULL, NULL);
++            if (ao->job) {
++                JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
++                memset(&info, 0, sizeof(info));
++                info.BasicLimitInformation.LimitFlags =
++                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++                if (!SetInformationJobObject(ao->job,
++                                             JobObjectExtendedLimitInformation,
++                                             &info, sizeof(info))) {
++                    LOGW("Audio output: could not configure job object: %lu",
++                         GetLastError());
++                    CloseHandle(ao->job);
++                    ao->job = NULL;
++                }
++            } else {
++                LOGW("Audio output: could not create job object: %lu",
++                     GetLastError());
++            }
++        }
++    }
++#else
++    (void) serial;
++#endif
++    return ao->managed;
++}
++
++bool
++sc_audio_output_is_managed(const struct sc_audio_output *ao) {
++    return ao->managed;
++}
++
++bool
++sc_audio_output_is_on_pc(const struct sc_audio_output *ao) {
++#ifdef _WIN32
++    return ao->managed && ao->process != NULL;
++#else
++    (void) ao;
++    return false;
++#endif
++}
++
++bool
++sc_audio_output_start(struct sc_audio_output *ao) {
++#ifdef _WIN32
++    if (!ao->managed) {
++        LOGW("Audio output: PC playback is not available");
++        return false;
++    }
++    if (ao->process) {
++        return true;
++    }
++    return start_child(ao);
++#else
++    (void) ao;
++    return false;
++#endif
++}
++
++void
++sc_audio_output_stop(struct sc_audio_output *ao) {
++#ifdef _WIN32
++    HANDLE process = ao->process;
++    if (!process) {
++        return;
++    }
++
++    TerminateProcess(process, 1);
++    WaitForSingleObject(process, 3000);
++
++    if (ao->observer_active) {
++        sc_process_observer_join(&ao->observer);
++        sc_process_observer_destroy(&ao->observer);
++        ao->observer_active = false;
++    }
++    CloseHandle(process);
++    ao->process = NULL;
++    LOGI("Audio output: playing on device (hidden scrcpy stopped)");
++#else
++    (void) ao;
++#endif
++}
++
++bool
++sc_audio_output_refresh(struct sc_audio_output *ao) {
++#ifdef _WIN32
++    HANDLE process = ao->process;
++    if (!ao->managed || !process) {
++        return false;
++    }
++    if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
++        return false;
++    }
++
++    DWORD exit_code = 0;
++    GetExitCodeProcess(process, &exit_code);
++    LOGW("Audio output: hidden scrcpy exited (code %lu); "
++         "audio stays on device", exit_code);
++
++    if (ao->observer_active) {
++        sc_process_observer_join(&ao->observer);
++        sc_process_observer_destroy(&ao->observer);
++        ao->observer_active = false;
++    }
++    CloseHandle(process);
++    ao->process = NULL;
++    return true;
++#else
++    (void) ao;
++    return false;
++#endif
++}
++
++void
++sc_audio_output_destroy(struct sc_audio_output *ao) {
++#ifdef _WIN32
++    sc_audio_output_stop(ao);
++    if (ao->job) {
++        CloseHandle(ao->job);
++        ao->job = NULL;
++    }
++    free(ao->exe_path);
++    ao->exe_path = NULL;
++#endif
++    free(ao->serial);
++    ao->serial = NULL;
++    ao->managed = false;
++}
+diff --git a/app/src/audio_output.h b/app/src/audio_output.h
+new file mode 100644
+index 0000000..f75a7ee
+--- /dev/null
++++ b/app/src/audio_output.h
+@@ -0,0 +1,52 @@
++#ifndef SC_AUDIO_OUTPUT_H
++#define SC_AUDIO_OUTPUT_H
++
++#include "common.h"
++
++#include <stdbool.h>
++
++#include "util/process.h"
++
++/*
++ * Manages an optional hidden scrcpy child process dedicated to audio capture.
++ *
++ * The main mirroring process disables its own audio stream so that audio can
++ * be switched between PC playback (child process running) and device playback
++ * (child process stopped) without closing or restarting the mirror window.
++ */
++struct sc_audio_output {
++    bool managed;
++    char *serial;
++#ifdef _WIN32
++    HANDLE job;
++    HANDLE process;
++    struct sc_process_observer observer;
++    bool observer_active;
++    char *exe_path;
++#endif
++};
++
++bool
++sc_audio_output_init(struct sc_audio_output *ao, bool managed,
++                     const char *serial);
++
++bool
++sc_audio_output_is_managed(const struct sc_audio_output *ao);
++
++bool
++sc_audio_output_start(struct sc_audio_output *ao);
++
++void
++sc_audio_output_stop(struct sc_audio_output *ao);
++
++bool
++sc_audio_output_is_on_pc(const struct sc_audio_output *ao);
++
++void
++sc_audio_output_destroy(struct sc_audio_output *ao);
++
++/* Refresh state after the child process has exited (or was stopped). */
++bool
++sc_audio_output_refresh(struct sc_audio_output *ao);
++
++#endif
+diff --git a/app/src/controller.c b/app/src/controller.c
+index 19e2acb..d0ac382 100644
+--- a/app/src/controller.c
++++ b/app/src/controller.c
+@@ -125,6 +125,12 @@ sc_controller_push_msg(struct sc_controller *controller,
+     return pushed;
+ }
+ 
++void
++sc_controller_suppress_clipboard_echo(struct sc_controller *controller,
++                                      const char *text) {
++    sc_receiver_suppress_clipboard_echo(&controller->receiver, text);
++}
++
+ void
+ sc_controller_resize_display(struct sc_controller *controller,
+                              uint16_t width, uint16_t height) {
+diff --git a/app/src/controller.h b/app/src/controller.h
+index 8888825..22cdf1d 100644
+--- a/app/src/controller.h
++++ b/app/src/controller.h
+@@ -68,6 +68,10 @@ bool
+ sc_controller_push_msg(struct sc_controller *controller,
+                        const struct sc_control_msg *msg);
+ 
++void
++sc_controller_suppress_clipboard_echo(struct sc_controller *controller,
++                                      const char *text);
++
+ void
+ sc_controller_resize_display(struct sc_controller *controller,
+                              uint16_t width, uint16_t height);
+diff --git a/app/src/events.h b/app/src/events.h
+index 9f42e29..e340846 100644
+--- a/app/src/events.h
++++ b/app/src/events.h
+@@ -22,6 +22,9 @@ enum {
+     SC_EVENT_AOA_OPEN_ERROR,
+     SC_EVENT_DISCONNECTED_ICON_LOADED,
+     SC_EVENT_DISCONNECTED_TIMEOUT,
++    SC_EVENT_TITLEBAR_REDRAW,
++    SC_EVENT_AUDIO_OUTPUT_CHANGED,
++    SC_EVENT_TEXT_INPUT_FLUSH,
+ };
+ 
+ bool
+diff --git a/app/src/input_manager.c b/app/src/input_manager.c
+index af6ef90..d6eb554 100644
+--- a/app/src/input_manager.c
++++ b/app/src/input_manager.c
+@@ -14,6 +14,10 @@
+ #include "util/log.h"
+ #include "util/sdl.h"
+ 
++#define SC_TEXT_FLUSH_DELAY_MS 30
++#define SC_TEXT_PASTE_MIN_INTERVAL_MS 80
++#define SC_TEXT_PENDING_MAX 65536
++
+ void
+ sc_input_manager_init(struct sc_input_manager *im,
+                       const struct sc_input_manager_params *params) {
+@@ -48,9 +52,204 @@ sc_input_manager_init(struct sc_input_manager *im,
+ 
+     im->next_sequence = 1; // 0 is reserved for SC_SEQUENCE_INVALID
+ 
++    im->text_pending = NULL;
++    im->text_pending_len = 0;
++    im->text_pending_cap = 0;
++    im->text_flush_timer = 0;
++    im->text_last_paste_ms = 0;
++
++    im->text_deferred_head = 0;
++    im->text_deferred_count = 0;
++
+     im->disconnected = false;
+ }
+ 
++static bool
++sc_input_manager_text_has_non_ascii(const char *text) {
++    for (const unsigned char *p = (const unsigned char *) text; *p; ++p) {
++        if (*p >= 0x80) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static Uint32 SDLCALL
++sc_input_manager_text_flush_timer_cb(void *userdata, SDL_TimerID timer_id,
++                                     Uint32 interval) {
++    (void) userdata;
++    (void) timer_id;
++    (void) interval;
++    sc_push_event(SC_EVENT_TEXT_INPUT_FLUSH);
++    return 0;
++}
++
++static void
++sc_input_manager_cancel_text_timer(struct sc_input_manager *im) {
++    if (im->text_flush_timer) {
++        SDL_RemoveTimer(im->text_flush_timer);
++        im->text_flush_timer = 0;
++    }
++}
++
++static void
++sc_input_manager_reset_text(struct sc_input_manager *im) {
++    sc_input_manager_cancel_text_timer(im);
++    im->text_pending_len = 0;
++    if (im->text_pending) {
++        im->text_pending[0] = '\0';
++    }
++    im->text_deferred_head = 0;
++    im->text_deferred_count = 0;
++}
++
++static void
++sc_input_manager_flush_text_ex(struct sc_input_manager *im, bool force) {
++    if (im->text_pending_len == 0) {
++        return;
++    }
++    if (!im->camera && im->kp && im->kp->ops->process_text
++            && !im->screen->paused && !im->disconnected) {
++        im->text_pending[im->text_pending_len] = '\0';
++        bool non_ascii = sc_input_manager_text_has_non_ascii(im->text_pending);
++        if (!force && non_ascii && im->text_last_paste_ms) {
++            Uint64 now = SDL_GetTicks();
++            Uint64 elapsed = now - im->text_last_paste_ms;
++            if (elapsed < SC_TEXT_PASTE_MIN_INTERVAL_MS) {
++                Uint32 remaining =
++                    (Uint32) (SC_TEXT_PASTE_MIN_INTERVAL_MS - elapsed);
++                im->text_flush_timer = SDL_AddTimer(remaining,
++                                                    sc_input_manager_text_flush_timer_cb,
++                                                    im);
++                if (im->text_flush_timer) {
++                    return;
++                }
++            }
++        }
++        struct sc_text_event evt = {
++            .text = im->text_pending,
++        };
++        im->kp->ops->process_text(im->kp, &evt);
++        if (non_ascii) {
++            im->text_last_paste_ms = SDL_GetTicks();
++        }
++    }
++    im->text_pending_len = 0;
++    if (im->text_pending) {
++        im->text_pending[0] = '\0';
++    }
++}
++
++static void
++sc_input_manager_flush_text(struct sc_input_manager *im, bool force) {
++    sc_input_manager_cancel_text_timer(im);
++    sc_input_manager_flush_text_ex(im, force);
++}
++
++static bool
++sc_input_manager_text_should_wait(struct sc_input_manager *im) {
++    if (im->text_pending_len == 0
++            || !sc_input_manager_text_has_non_ascii(im->text_pending)
++            || !im->text_last_paste_ms) {
++        return false;
++    }
++    Uint64 now = SDL_GetTicks();
++    return now - im->text_last_paste_ms < SC_TEXT_PASTE_MIN_INTERVAL_MS;
++}
++
++static void
++sc_input_manager_replay_deferred(struct sc_input_manager *im) {
++    while (im->text_deferred_count > 0 && im->text_pending_len == 0
++            && !im->disconnected) {
++        SDL_Event event = im->text_deferred[im->text_deferred_head];
++        im->text_deferred_head =
++            (im->text_deferred_head + 1)
++            % (sizeof(im->text_deferred) / sizeof(im->text_deferred[0]));
++        --im->text_deferred_count;
++        sc_input_manager_handle_event(im, &event);
++    }
++}
++
++static bool
++sc_input_manager_defer_event(struct sc_input_manager *im,
++                             const SDL_Event *event) {
++    const size_t capacity = sizeof(im->text_deferred)
++                          / sizeof(im->text_deferred[0]);
++    if (im->text_deferred_count >= capacity) {
++        return false;
++    }
++    size_t index = (im->text_deferred_head + im->text_deferred_count)
++                 % capacity;
++    im->text_deferred[index] = *event;
++    ++im->text_deferred_count;
++
++    if (!im->text_flush_timer) {
++        Uint64 now = SDL_GetTicks();
++        Uint64 elapsed = now - im->text_last_paste_ms;
++        Uint32 remaining = elapsed < SC_TEXT_PASTE_MIN_INTERVAL_MS
++                         ? (Uint32) (SC_TEXT_PASTE_MIN_INTERVAL_MS - elapsed)
++                         : 1;
++        im->text_flush_timer =
++            SDL_AddTimer(remaining, sc_input_manager_text_flush_timer_cb, im);
++        if (!im->text_flush_timer) {
++            --im->text_deferred_count;
++            return false;
++        }
++    }
++    return true;
++}
++
++void
++sc_input_manager_flush_text_on_timer(struct sc_input_manager *im) {
++    im->text_flush_timer = 0;
++    sc_input_manager_flush_text_ex(im, false);
++    if (im->text_pending_len == 0) {
++        sc_input_manager_replay_deferred(im);
++    }
++}
++
++void
++sc_input_manager_destroy(struct sc_input_manager *im) {
++    sc_input_manager_cancel_text_timer(im);
++    free(im->text_pending);
++    im->text_pending = NULL;
++    im->text_pending_len = 0;
++    im->text_pending_cap = 0;
++    im->text_last_paste_ms = 0;
++    im->text_deferred_head = 0;
++    im->text_deferred_count = 0;
++}
++
++static bool
++sc_input_manager_append_text(struct sc_input_manager *im, const char *text) {
++    size_t n = strlen(text);
++    size_t needed = im->text_pending_len + n + 1;
++    if (needed > im->text_pending_cap) {
++        size_t cap = im->text_pending_cap ? im->text_pending_cap : 128;
++        while (cap < needed && cap < SC_TEXT_PENDING_MAX) {
++            if (cap > SC_TEXT_PENDING_MAX / 2) {
++                cap = SC_TEXT_PENDING_MAX;
++                break;
++            }
++            cap *= 2;
++        }
++        if (cap < needed) {
++            return false;
++        }
++        char *buf = realloc(im->text_pending, cap);
++        if (!buf) {
++            LOG_OOM();
++            return false;
++        }
++        im->text_pending = buf;
++        im->text_pending_cap = cap;
++    }
++    memcpy(im->text_pending + im->text_pending_len, text, n);
++    im->text_pending_len += n;
++    im->text_pending[im->text_pending_len] = '\0';
++    return true;
++}
++
+ static void
+ send_keycode(struct sc_input_manager *im, enum android_keycode keycode,
+              enum sc_action action, const char *name) {
+@@ -86,6 +285,37 @@ action_app_switch(struct sc_input_manager *im, enum sc_action action) {
+     send_keycode(im, AKEYCODE_APP_SWITCH, action, "APP_SWITCH");
+ }
+ 
++bool
++sc_input_manager_press_nav(struct sc_input_manager *im,
++                           enum sc_nav_bar_action action) {
++    if (!im->controller || !im->kp || im->camera || im->disconnected) {
++        return false;
++    }
++
++    enum android_keycode keycode;
++    const char *name;
++    switch (action) {
++        case SC_NAV_BAR_ACTION_BACK:
++            keycode = AKEYCODE_BACK;
++            name = "BACK";
++            break;
++        case SC_NAV_BAR_ACTION_HOME:
++            keycode = AKEYCODE_HOME;
++            name = "HOME";
++            break;
++        case SC_NAV_BAR_ACTION_RECENTS:
++            keycode = AKEYCODE_APP_SWITCH;
++            name = "APP_SWITCH";
++            break;
++        default:
++            return false;
++    }
++
++    send_keycode(im, keycode, SC_ACTION_DOWN, name);
++    send_keycode(im, keycode, SC_ACTION_UP, name);
++    return true;
++}
++
+ static inline void
+ action_power(struct sc_input_manager *im, enum sc_action action) {
+     send_keycode(im, AKEYCODE_POWER, action, "POWER");
+@@ -367,11 +597,50 @@ sc_input_manager_process_text_input(struct sc_input_manager *im,
+         return;
+     }
+ 
+-    struct sc_text_event evt = {
+-        .text = event->text,
+-    };
++    const char *text = event->text;
++    if (!text || !*text) {
++        return;
++    }
+ 
+-    im->kp->ops->process_text(im->kp, &evt);
++    if (!sc_input_manager_text_has_non_ascii(text)
++            && im->text_pending_len == 0) {
++        struct sc_text_event evt = {
++            .text = text,
++        };
++        im->kp->ops->process_text(im->kp, &evt);
++        return;
++    }
++
++    size_t n = strlen(text);
++    if (im->text_pending_len > 0
++            && im->text_pending_len + n >= SC_TEXT_PENDING_MAX) {
++        sc_input_manager_flush_text(im, true);
++    }
++    if (n + 1 > SC_TEXT_PENDING_MAX) {
++        struct sc_text_event evt = {
++            .text = text,
++        };
++        im->kp->ops->process_text(im->kp, &evt);
++        return;
++    }
++    if (!sc_input_manager_append_text(im, text)) {
++        sc_input_manager_flush_text(im, true);
++        struct sc_text_event evt = {
++            .text = text,
++        };
++        im->kp->ops->process_text(im->kp, &evt);
++        return;
++    }
++
++    if (!im->text_flush_timer) {
++        im->text_flush_timer = SDL_AddTimer(SC_TEXT_FLUSH_DELAY_MS,
++                                            sc_input_manager_text_flush_timer_cb,
++                                            im);
++        if (!im->text_flush_timer) {
++            LOGW("Could not start text flush timer: %s", SDL_GetError());
++            sc_input_manager_flush_text(im, true);
++        }
++    }
+ }
+ 
+ static bool
+@@ -1155,6 +1424,7 @@ sc_input_manager_process_file(struct sc_input_manager *im,
+ 
+ static void
+ sc_input_manager_on_device_disconnected(struct sc_input_manager *im) {
++    sc_input_manager_reset_text(im);
+     im->disconnected = true;
+ 
+     struct sc_fps_counter *fps_counter = &im->screen->fps_counter;
+@@ -1166,10 +1436,41 @@ sc_input_manager_on_device_disconnected(struct sc_input_manager *im) {
+ void
+ sc_input_manager_handle_event(struct sc_input_manager *im,
+                               const SDL_Event *event) {
++    switch (event->type) {
++        case SDL_EVENT_KEY_DOWN:
++        case SDL_EVENT_KEY_UP:
++        case SDL_EVENT_MOUSE_BUTTON_DOWN:
++        case SDL_EVENT_MOUSE_BUTTON_UP:
++        case SDL_EVENT_MOUSE_WHEEL:
++        case SDL_EVENT_FINGER_DOWN:
++        case SDL_EVENT_FINGER_UP:
++        case SDL_EVENT_DROP_FILE:
++            // Do not let input overtake buffered IME text, and do not
++            // overwrite the device clipboard while the previous paste is
++            // still in flight.
++            if (sc_input_manager_text_should_wait(im)) {
++                if (sc_input_manager_defer_event(im, event)) {
++                    return;
++                }
++            }
++            if (im->text_pending_len > 0) {
++                // Flush buffered IME text before an event that may inject
++                // input, then replay any events deferred behind it.
++                sc_input_manager_flush_text(im, true);
++                sc_input_manager_replay_deferred(im);
++            }
++            break;
++        default:
++            break;
++    }
++
+     switch (event->type) {
+         case SDL_EVENT_TEXT_INPUT:
+             sc_input_manager_process_text_input(im, &event->text);
+             break;
++        case SC_EVENT_TEXT_INPUT_FLUSH:
++            sc_input_manager_flush_text_on_timer(im);
++            break;
+         case SDL_EVENT_KEY_DOWN:
+         case SDL_EVENT_KEY_UP:
+             sc_input_manager_process_key(im, &event->key);
+diff --git a/app/src/input_manager.h b/app/src/input_manager.h
+index c986cbc..e48f425 100644
+--- a/app/src/input_manager.h
++++ b/app/src/input_manager.h
+@@ -4,12 +4,15 @@
+ #include "common.h"
+ 
+ #include <stdbool.h>
++#include <stddef.h>
+ #include <stdint.h>
+ #include <SDL3/SDL_events.h>
+ #include <SDL3/SDL_keycode.h>
++#include <SDL3/SDL_timer.h>
+ 
+ #include "controller.h"
+ #include "file_pusher.h"
++#include "nav_bar.h"
+ #include "options.h"
+ #include "trait/gamepad_processor.h"
+ #include "trait/key_processor.h"
+@@ -47,6 +50,19 @@ struct sc_input_manager {
+ 
+     uint64_t next_sequence; // used for request acknowledgements
+ 
++    // Buffer consecutive IME text events so that a multi-character commit is
++    // injected as a single clipboard paste.
++    char *text_pending;
++    size_t text_pending_len;
++    size_t text_pending_cap;
++    SDL_TimerID text_flush_timer;
++    Uint64 text_last_paste_ms;
++
++    // Input events that must not overtake a pending clipboard paste.
++    SDL_Event text_deferred[32];
++    size_t text_deferred_head;
++    size_t text_deferred_count;
++
+     bool disconnected;
+ };
+ 
+@@ -73,4 +89,16 @@ void
+ sc_input_manager_handle_event(struct sc_input_manager *im,
+                               const SDL_Event *event);
+ 
++// Flush buffered IME text when the debounce/interval timer expires.
++void
++sc_input_manager_flush_text_on_timer(struct sc_input_manager *im);
++
++void
++sc_input_manager_destroy(struct sc_input_manager *im);
++
++// Send a navigation key (BACK/HOME/APP_SWITCH) from the in-window nav bar.
++bool
++sc_input_manager_press_nav(struct sc_input_manager *im,
++                           enum sc_nav_bar_action action);
++
+ #endif
+diff --git a/app/src/keyboard_sdk.c b/app/src/keyboard_sdk.c
+index 466a1ae..b1a0c53 100644
+--- a/app/src/keyboard_sdk.c
++++ b/app/src/keyboard_sdk.c
+@@ -295,6 +295,39 @@ sc_key_processor_process_key(struct sc_key_processor *kp,
+     }
+ }
+ 
++static bool
++sc_keyboard_text_has_non_ascii(const char *text) {
++    for (const unsigned char *p = (const unsigned char *) text; *p; ++p) {
++        if (*p >= 0x80) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void
++sc_keyboard_inject_text_via_clipboard(struct sc_keyboard_sdk *kb,
++                                      const char *text) {
++    char *text_dup = strdup(text);
++    if (!text_dup) {
++        LOGW("Could not strdup clipboard text");
++        return;
++    }
++
++    struct sc_control_msg msg;
++    msg.type = SC_CONTROL_MSG_TYPE_SET_CLIPBOARD;
++    msg.set_clipboard.sequence = SC_SEQUENCE_INVALID;
++    msg.set_clipboard.text = text_dup;
++    msg.set_clipboard.paste = true;
++    // The server's clipboard listener may echo this value back to the
++    // computer even though it was set for injection; ignore that echo.
++    sc_controller_suppress_clipboard_echo(kb->controller, text);
++    if (!sc_controller_push_msg(kb->controller, &msg)) {
++        free(text_dup);
++        LOGW("Could not request 'inject unicode text via clipboard'");
++    }
++}
++
+ static void
+ sc_key_processor_process_text(struct sc_key_processor *kp,
+                               const struct sc_text_event *event) {
+@@ -305,10 +338,22 @@ sc_key_processor_process_text(struct sc_key_processor *kp,
+         return;
+     }
+ 
++    const char *text = event->text;
++    if (!text || !*text) {
++        return;
++    }
++
++    if (sc_keyboard_text_has_non_ascii(text)) {
++        // The Android virtual KeyCharacterMap cannot map most non-ASCII
++        // characters (Chinese, emoji, full-width punctuation, etc.).
++        // Reuse the Unicode-capable clipboard paste channel instead.
++        sc_keyboard_inject_text_via_clipboard(kb, text);
++        return;
++    }
++
+     if (kb->key_inject_mode == SC_KEY_INJECT_MODE_MIXED) {
+-        char c = event->text[0];
+-        if (isalpha(c) || c == ' ') {
+-            assert(event->text[1] == '\0');
++        unsigned char c = (unsigned char) text[0];
++        if (text[1] == '\0' && (isalpha(c) || c == ' ')) {
+             // Letters and space are handled as raw key events
+             return;
+         }
+@@ -316,7 +361,7 @@ sc_key_processor_process_text(struct sc_key_processor *kp,
+ 
+     struct sc_control_msg msg;
+     msg.type = SC_CONTROL_MSG_TYPE_INJECT_TEXT;
+-    msg.inject_text.text = strdup(event->text);
++    msg.inject_text.text = strdup(text);
+     if (!msg.inject_text.text) {
+         LOGW("Could not strdup input text");
+         return;
+diff --git a/app/src/nav_bar.c b/app/src/nav_bar.c
+new file mode 100644
+index 0000000..bd3d67a
+--- /dev/null
++++ b/app/src/nav_bar.c
+@@ -0,0 +1,251 @@
++#include "nav_bar.h"
++
++#include <math.h>
++#include <string.h>
++
++#include "util/log.h"
++
++#define SC_NAV_BAR_ICON_TEX_SIZE 64
++
++#define SC_NAV_BAR_COLOR_R 25
++#define SC_NAV_BAR_COLOR_G 27
++#define SC_NAV_BAR_COLOR_B 32
++
++void
++sc_nav_bar_init(struct sc_nav_bar *nb) {
++    memset(nb, 0, sizeof(*nb));
++    nb->hover = SC_NAV_BAR_ACTION_NONE;
++    nb->pressed = SC_NAV_BAR_ACTION_NONE;
++    nb->pointer_down = false;
++    nb->textures_tried = false;
++    nb->enabled = true;
++}
++
++void
++sc_nav_bar_reset(struct sc_nav_bar *nb) {
++    nb->hover = SC_NAV_BAR_ACTION_NONE;
++    nb->pressed = SC_NAV_BAR_ACTION_NONE;
++    nb->pointer_down = false;
++}
++
++float
++sc_nav_bar_height(float ui_scale) {
++    if (ui_scale <= 0) {
++        ui_scale = 1.f;
++    }
++    return SC_NAV_BAR_HEIGHT_POINTS * ui_scale;
++}
++
++int
++sc_nav_bar_hit_test(float x, float y, float window_width, float window_height,
++                    float ui_scale) {
++    if (window_width <= 0 || window_height <= 0) {
++        return SC_NAV_BAR_ACTION_NONE;
++    }
++    float bar_height = sc_nav_bar_height(ui_scale);
++    float bar_y = window_height - bar_height;
++    if (y < bar_y || y >= window_height || x < 0 || x >= window_width) {
++        return SC_NAV_BAR_ACTION_NONE;
++    }
++    float cell_width = window_width / 3.f;
++    int index = (int) (x / cell_width);
++    if (index < SC_NAV_BAR_ACTION_BACK) {
++        index = SC_NAV_BAR_ACTION_BACK;
++    } else if (index > SC_NAV_BAR_ACTION_RECENTS) {
++        index = SC_NAV_BAR_ACTION_RECENTS;
++    }
++    return index;
++}
++
++static float
++distance_to_segment(float px, float py, float ax, float ay, float bx, float by) {
++    float vx = bx - ax;
++    float vy = by - ay;
++    float wx = px - ax;
++    float wy = py - ay;
++    float len2 = vx * vx + vy * vy;
++    float t = len2 > 0.f ? (wx * vx + wy * vy) / len2 : 0.f;
++    if (t < 0.f) {
++        t = 0.f;
++    } else if (t > 1.f) {
++        t = 1.f;
++    }
++    float dx = px - (ax + t * vx);
++    float dy = py - (ay + t * vy);
++    return sqrtf(dx * dx + dy * dy);
++}
++
++// Signed distance shapes are evaluated in 64x64 pixel units and converted to
++// coverage with a one-pixel anti-aliasing band.
++static float
++icon_coverage(int index, float px, float py) {
++    const float cx = SC_NAV_BAR_ICON_TEX_SIZE * 0.5f;
++    const float cy = SC_NAV_BAR_ICON_TEX_SIZE * 0.5f;
++    float distance;
++    float half_stroke;
++
++    if (index == SC_NAV_BAR_ACTION_BACK) {
++        float d1 = distance_to_segment(px, py, 51.2f, 32.f, 15.4f, 32.f);
++        float d2 = distance_to_segment(px, py, 29.4f, 17.9f, 15.4f, 32.f);
++        float d3 = distance_to_segment(px, py, 29.4f, 46.1f, 15.4f, 32.f);
++        distance = fminf(d1, fminf(d2, d3));
++        half_stroke = 3.3f;
++    } else if (index == SC_NAV_BAR_ACTION_HOME) {
++        float dx = px - cx;
++        float dy = py - cy;
++        distance = fabsf(sqrtf(dx * dx + dy * dy) - 17.3f);
++        half_stroke = 3.0f;
++    } else {
++        float qx = fabsf(px - cx) - (18.6f - 6.4f);
++        float qy = fabsf(py - cy) - (18.6f - 6.4f);
++        float ox = fmaxf(qx, 0.f);
++        float oy = fmaxf(qy, 0.f);
++        float outside = sqrtf(ox * ox + oy * oy);
++        float inside = fminf(fmaxf(qx, qy), 0.f);
++        float sdf = outside + inside - 6.4f;
++        distance = fabsf(sdf);
++        half_stroke = 3.0f;
++    }
++
++    float coverage = half_stroke + 0.5f - distance;
++    if (coverage < 0.f) {
++        return 0.f;
++    }
++    if (coverage > 1.f) {
++        return 1.f;
++    }
++    return coverage;
++}
++
++static SDL_Texture *
++create_icon_texture(SDL_Renderer *renderer, int index) {
++    const int size = SC_NAV_BAR_ICON_TEX_SIZE;
++    SDL_Surface *surface = SDL_CreateSurface(size, size, SDL_PIXELFORMAT_ARGB8888);
++    if (!surface) {
++        LOGW("Could not create nav bar icon surface: %s", SDL_GetError());
++        return NULL;
++    }
++    if (!SDL_LockSurface(surface)) {
++        LOGW("Could not lock nav bar icon surface: %s", SDL_GetError());
++        SDL_DestroySurface(surface);
++        return NULL;
++    }
++
++    Uint32 *pixels = surface->pixels;
++    int pitch = surface->pitch / 4;
++    for (int y = 0; y < size; ++y) {
++        for (int x = 0; x < size; ++x) {
++            float coverage = icon_coverage(index, x + 0.5f, y + 0.5f);
++            Uint8 alpha = (Uint8) (coverage * 255.f + 0.5f);
++            // Straight alpha, light icon color (#E8EAEE).
++            pixels[y * pitch + x] = ((Uint32) alpha << 24)
++                                  | ((Uint32) 232 << 16)
++                                  | ((Uint32) 234 << 8)
++                                  | 238;
++        }
++    }
++    SDL_UnlockSurface(surface);
++
++    SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, surface);
++    SDL_DestroySurface(surface);
++    if (!texture) {
++        LOGW("Could not create nav bar icon texture: %s", SDL_GetError());
++        return NULL;
++    }
++    if (!SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND)) {
++        LOGW("Could not set nav bar icon blend mode: %s", SDL_GetError());
++    }
++    return texture;
++}
++
++static bool
++ensure_textures(struct sc_nav_bar *nb, SDL_Renderer *renderer) {
++    if (nb->textures_tried) {
++        return nb->enabled;
++    }
++    nb->textures_tried = true;
++
++    for (int i = SC_NAV_BAR_ACTION_BACK; i <= SC_NAV_BAR_ACTION_RECENTS; ++i) {
++        nb->icons[i] = create_icon_texture(renderer, i);
++        if (!nb->icons[i]) {
++            nb->enabled = false;
++            break;
++        }
++    }
++    if (!nb->enabled) {
++        sc_nav_bar_destroy(nb);
++    }
++    return nb->enabled;
++}
++
++void
++sc_nav_bar_render(struct sc_nav_bar *nb, SDL_Renderer *renderer,
++                  float window_width, float window_height, float ui_scale,
++                  bool visible) {
++    if (!visible) {
++        sc_nav_bar_reset(nb);
++        return;
++    }
++    if (window_width <= 0 || window_height <= 0 || ui_scale <= 0) {
++        return;
++    }
++    if (!ensure_textures(nb, renderer)) {
++        return;
++    }
++
++    float bar_height = sc_nav_bar_height(ui_scale);
++    float bar_width = window_width;
++    float bar_y = window_height - bar_height;
++    if (bar_height <= 0 || bar_width <= 0) {
++        return;
++    }
++
++    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
++
++    SDL_FRect bar_rect = { 0, bar_y, bar_width, bar_height };
++    SDL_SetRenderDrawColor(renderer, SC_NAV_BAR_COLOR_R, SC_NAV_BAR_COLOR_G,
++                           SC_NAV_BAR_COLOR_B, 255);
++    SDL_RenderFillRect(renderer, &bar_rect);
++
++    int active = nb->pressed != SC_NAV_BAR_ACTION_NONE
++               ? nb->pressed : nb->hover;
++    if (active >= SC_NAV_BAR_ACTION_BACK
++            && active <= SC_NAV_BAR_ACTION_RECENTS) {
++        float cell_width = bar_width / 3.f;
++        SDL_FRect cell = { active * cell_width, bar_y, cell_width, bar_height };
++        if (nb->pressed != SC_NAV_BAR_ACTION_NONE) {
++            SDL_SetRenderDrawColor(renderer, 64, 70, 82, 255);
++        } else {
++            SDL_SetRenderDrawColor(renderer, 47, 51, 60, 255);
++        }
++        SDL_RenderFillRect(renderer, &cell);
++    }
++
++    float divider_height = fmaxf(1.f, ui_scale);
++    SDL_FRect divider = { 0, bar_y, bar_width, divider_height };
++    SDL_SetRenderDrawColor(renderer, 48, 52, 60, 255);
++    SDL_RenderFillRect(renderer, &divider);
++
++    float cell_width = bar_width / 3.f;
++    float icon_size = fminf(bar_height * 0.74f, cell_width * 0.30f);
++    for (int i = SC_NAV_BAR_ACTION_BACK; i <= SC_NAV_BAR_ACTION_RECENTS; ++i) {
++        SDL_FRect dst = {
++            (i + 0.5f) * cell_width - icon_size / 2.f,
++            bar_y + (bar_height - icon_size) / 2.f,
++            icon_size,
++            icon_size,
++        };
++        SDL_RenderTexture(renderer, nb->icons[i], NULL, &dst);
++    }
++}
++
++void
++sc_nav_bar_destroy(struct sc_nav_bar *nb) {
++    for (int i = 0; i < 3; ++i) {
++        if (nb->icons[i]) {
++            SDL_DestroyTexture(nb->icons[i]);
++            nb->icons[i] = NULL;
++        }
++    }
++    nb->textures_tried = true;
++}
+diff --git a/app/src/nav_bar.h b/app/src/nav_bar.h
+new file mode 100644
+index 0000000..091dc48
+--- /dev/null
++++ b/app/src/nav_bar.h
+@@ -0,0 +1,50 @@
++#ifndef SC_NAV_BAR_H
++#define SC_NAV_BAR_H
++
++#include "common.h"
++
++#include <stdbool.h>
++#include <SDL3/SDL.h>
++
++#define SC_NAV_BAR_HEIGHT_POINTS 40.f
++
++enum sc_nav_bar_action {
++    SC_NAV_BAR_ACTION_NONE = -1,
++    SC_NAV_BAR_ACTION_BACK = 0,
++    SC_NAV_BAR_ACTION_HOME = 1,
++    SC_NAV_BAR_ACTION_RECENTS = 2,
++};
++
++struct sc_nav_bar {
++    SDL_Texture *icons[3];
++    int hover; // -1 or one of enum sc_nav_bar_action
++    int pressed; // -1 or one of enum sc_nav_bar_action
++    bool pointer_down;
++    bool textures_tried;
++    bool enabled;
++};
++
++void
++sc_nav_bar_init(struct sc_nav_bar *nb);
++
++void
++sc_nav_bar_destroy(struct sc_nav_bar *nb);
++
++void
++sc_nav_bar_reset(struct sc_nav_bar *nb);
++
++// Height in window coordinates for the given UI DPI scale.
++float
++sc_nav_bar_height(float ui_scale);
++
++// x and y are in window coordinates
++int
++sc_nav_bar_hit_test(float x, float y, float window_width, float window_height,
++                    float ui_scale);
++
++void
++sc_nav_bar_render(struct sc_nav_bar *nb, SDL_Renderer *renderer,
++                  float window_width, float window_height, float ui_scale,
++                  bool visible);
++
++#endif
+diff --git a/app/src/receiver.c b/app/src/receiver.c
+index be0be0c..7c38f43 100644
+--- a/app/src/receiver.c
++++ b/app/src/receiver.c
+@@ -3,7 +3,9 @@
+ #include <assert.h>
+ #include <inttypes.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <SDL3/SDL_clipboard.h>
++#include <SDL3/SDL_timer.h>
+ 
+ #include "device_msg.h"
+ #include "events.h"
+@@ -34,14 +36,66 @@ sc_receiver_init(struct sc_receiver *receiver, sc_socket control_socket,
+     receiver->cbs = cbs;
+     receiver->cbs_userdata = cbs_userdata;
+ 
++    for (size_t i = 0;
++            i < sizeof(receiver->clipboard_expected)
++                / sizeof(receiver->clipboard_expected[0]); ++i) {
++        receiver->clipboard_expected[i] = NULL;
++        receiver->clipboard_expected_deadline[i] = 0;
++    }
++    receiver->clipboard_expected_next = 0;
++
+     return true;
+ }
+ 
+ void
+ sc_receiver_destroy(struct sc_receiver *receiver) {
++    for (size_t i = 0;
++            i < sizeof(receiver->clipboard_expected)
++                / sizeof(receiver->clipboard_expected[0]); ++i) {
++        free(receiver->clipboard_expected[i]);
++        receiver->clipboard_expected[i] = NULL;
++    }
+     sc_mutex_destroy(&receiver->mutex);
+ }
+ 
++#define SC_CLIPBOARD_ECHO_SUPPRESS_MS 3000
++
++void
++sc_receiver_suppress_clipboard_echo(struct sc_receiver *receiver,
++                                    const char *text) {
++    if (!text) {
++        return;
++    }
++
++    const size_t count = sizeof(receiver->clipboard_expected)
++                       / sizeof(receiver->clipboard_expected[0]);
++    uint64_t deadline = SDL_GetTicks() + SC_CLIPBOARD_ECHO_SUPPRESS_MS;
++
++    sc_mutex_lock(&receiver->mutex);
++    for (size_t i = 0; i < count; ++i) {
++        if (receiver->clipboard_expected[i]
++                && !strcmp(receiver->clipboard_expected[i], text)) {
++            receiver->clipboard_expected_deadline[i] = deadline;
++            sc_mutex_unlock(&receiver->mutex);
++            return;
++        }
++    }
++
++    char *dup = strdup(text);
++    if (!dup) {
++        sc_mutex_unlock(&receiver->mutex);
++        LOG_OOM();
++        return;
++    }
++
++    size_t slot = receiver->clipboard_expected_next;
++    receiver->clipboard_expected_next = (slot + 1) % count;
++    free(receiver->clipboard_expected[slot]);
++    receiver->clipboard_expected[slot] = dup;
++    receiver->clipboard_expected_deadline[slot] = deadline;
++    sc_mutex_unlock(&receiver->mutex);
++}
++
+ static void
+ task_set_clipboard(void *userdata) {
+     assert(sc_thread_is_main());
+@@ -85,6 +139,26 @@ process_msg(struct sc_receiver *receiver, struct sc_device_msg *msg) {
+             // Take ownership of the text (do not destroy the msg)
+             char *text = msg->clipboard.text;
+ 
++            bool suppress = false;
++            uint64_t now = SDL_GetTicks();
++            sc_mutex_lock(&receiver->mutex);
++            for (size_t i = 0;
++                    i < sizeof(receiver->clipboard_expected)
++                        / sizeof(receiver->clipboard_expected[0]); ++i) {
++                if (receiver->clipboard_expected[i]
++                        && now <= receiver->clipboard_expected_deadline[i]
++                        && !strcmp(receiver->clipboard_expected[i], text)) {
++                    suppress = true;
++                    break;
++                }
++            }
++            sc_mutex_unlock(&receiver->mutex);
++            if (suppress) {
++                LOGD("Ignoring clipboard echo for injected text");
++                free(text);
++                break;
++            }
++
+             bool ok = sc_run_on_main_thread(task_set_clipboard, text, false);
+             if (!ok) {
+                 LOGW("Could not post clipboard to main thread");
+diff --git a/app/src/receiver.h b/app/src/receiver.h
+index b1ae4fd..cf8a738 100644
+--- a/app/src/receiver.h
++++ b/app/src/receiver.h
+@@ -4,6 +4,8 @@
+ #include "common.h"
+ 
+ #include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
+ 
+ #include "uhid/uhid_output.h"
+ #include "util/acksync.h"
+@@ -22,6 +24,13 @@ struct sc_receiver {
+ 
+     const struct sc_receiver_callbacks *cbs;
+     void *cbs_userdata;
++
++    // Text injected through SET_CLIPBOARD may be echoed back by the device
++    // clipboard listener; suppress those echoes (including delayed ones from
++    // previous injections) so they do not overwrite the computer clipboard.
++    char *clipboard_expected[8];
++    uint64_t clipboard_expected_deadline[8];
++    size_t clipboard_expected_next;
+ };
+ 
+ struct sc_receiver_callbacks {
+@@ -35,6 +44,10 @@ sc_receiver_init(struct sc_receiver *receiver, sc_socket control_socket,
+ void
+ sc_receiver_destroy(struct sc_receiver *receiver);
+ 
++void
++sc_receiver_suppress_clipboard_echo(struct sc_receiver *receiver,
++                                    const char *text);
++
+ bool
+ sc_receiver_start(struct sc_receiver *receiver);
+ 
+diff --git a/app/src/scrcpy.c b/app/src/scrcpy.c
+index 0967e5d..8376b5a 100644
+--- a/app/src/scrcpy.c
++++ b/app/src/scrcpy.c
+@@ -373,6 +373,23 @@ sc_init_video_hwdec(struct sc_hwdec *hwdec, enum sc_hwdec_mode mode,
+     return sc_hwdec_init(hwdec, AV_HWDEVICE_TYPE_NONE, NULL, false, NULL);
+ }
+ 
++#ifdef _WIN32
++static bool
++scrcpy_manage_audio_output(const struct scrcpy_options *options) {
++    return options->window
++        && options->video
++        && options->video_playback
++        && options->video_source == SC_VIDEO_SOURCE_DISPLAY
++        && options->control
++        && !options->window_borderless
++        && !options->record_filename
++        && options->audio
++        && options->audio_playback
++        && (options->audio_source == SC_AUDIO_SOURCE_AUTO
++            || options->audio_source == SC_AUDIO_SOURCE_OUTPUT);
++}
++#endif
++
+ enum scrcpy_exit_code
+ scrcpy(struct scrcpy_options *options) {
+     static struct scrcpy scrcpy;
+@@ -382,6 +399,20 @@ scrcpy(struct scrcpy_options *options) {
+ #endif
+     struct scrcpy *s = &scrcpy;
+ 
++    bool managed_audio = false;
++#ifdef _WIN32
++    managed_audio = scrcpy_manage_audio_output(options);
++    if (managed_audio) {
++        // The custom titlebar toggles audio by starting/stopping a hidden
++        // audio-only scrcpy child. The mirroring process must not capture the
++        // audio stream itself, otherwise device audio would stay redirected.
++        LOGI("Audio output is managed by the titlebar; "
++             "main audio stream disabled");
++        options->audio = false;
++        options->audio_playback = false;
++    }
++#endif
++
+     // Minimal SDL initialization
+     if (!SDL_Init(SDL_INIT_EVENTS)) {
+         LOGE("Could not initialize SDL: %s", SDL_GetError());
+@@ -828,6 +859,8 @@ aoa_complete:
+             .shortcut_mods = options->shortcut_mods,
+             .window_title = window_title,
+             .always_on_top = options->always_on_top,
++            .audio_managed = managed_audio,
++            .serial = serial,
+             .window_x = options->window_x,
+             .window_y = options->window_y,
+             .window_width = options->window_width,
+diff --git a/app/src/screen.c b/app/src/screen.c
+index fec823e..9a73cf3 100644
+--- a/app/src/screen.c
++++ b/app/src/screen.c
+@@ -1,6 +1,7 @@
+ #include "screen.h"
+ 
+ #include <assert.h>
++#include <math.h>
+ #include <string.h>
+ #include <SDL3/SDL.h>
+ 
+@@ -14,10 +15,50 @@
+ 
+ #define DOWNCAST(SINK) container_of(SINK, struct sc_screen, frame_sink)
+ 
++static inline float
++sc_screen_ui_scale(struct sc_screen *screen) {
++    if (!screen->window) {
++        return 1.f;
++    }
++    float scale = sc_titlebar_get_scale(screen->window);
++    return scale > 0 ? scale : 1.f;
++}
++
++static inline bool
++sc_screen_titlebar_active(struct sc_screen *screen) {
++    if (!screen->custom_chrome || !screen->window) {
++        return false;
++    }
++    SDL_WindowFlags flags = SDL_GetWindowFlags(screen->window);
++    return !(flags & SDL_WINDOW_FULLSCREEN);
++}
++
++static inline float
++sc_screen_chrome_extra_height(struct sc_screen *screen) {
++    if (!screen->custom_chrome) {
++        return 0.f;
++    }
++    float scale = sc_screen_ui_scale(screen);
++    float extra = 0.f;
++    if (sc_screen_titlebar_active(screen)) {
++        extra += sc_titlebar_height(scale);
++    }
++    if (screen->video && !screen->camera) {
++        extra += sc_nav_bar_height(scale);
++    }
++    return extra;
++}
++
+ static void
+ set_aspect_ratio(struct sc_screen *screen, struct sc_size content_size) {
+     assert(content_size.width && content_size.height);
+ 
++    if (screen->custom_chrome) {
++        // The window also contains the custom titlebar and the bottom bar, so
++        // a fixed aspect ratio lock cannot be used.
++        return;
++    }
++
+     if (screen->window_aspect_ratio_lock) {
+         float ar = (float) content_size.width / content_size.height;
+         bool ok = SDL_SetWindowAspectRatio(screen->window, ar, ar);
+@@ -49,7 +90,7 @@ is_windowed(struct sc_screen *screen) {
+ 
+ // get the preferred display bounds (i.e. the screen bounds with some margins)
+ static bool
+-get_preferred_display_bounds(struct sc_size *bounds) {
++get_preferred_display_bounds(struct sc_screen *screen, struct sc_size *bounds) {
+     SDL_Rect rect;
+     SDL_DisplayID display = SDL_GetPrimaryDisplay();
+     if (!display) {
+@@ -63,8 +104,9 @@ get_preferred_display_bounds(struct sc_size *bounds) {
+         return false;
+     }
+ 
++    int extra = (int) sc_screen_chrome_extra_height(screen);
+     bounds->width = MAX(0, rect.w - DISPLAY_MARGINS);
+-    bounds->height = MAX(0, rect.h - DISPLAY_MARGINS);
++    bounds->height = MAX(0, rect.h - DISPLAY_MARGINS - extra);
+     return true;
+ }
+ 
+@@ -84,8 +126,8 @@ is_optimal_size(struct sc_size current_size, struct sc_size content_size) {
+ //  - it keeps the aspect ratio
+ //  - it scales down to make it fit in the display_size
+ static struct sc_size
+-get_optimal_size(struct sc_size current_size, struct sc_size content_size,
+-                 bool within_display_bounds) {
++get_optimal_size(struct sc_screen *screen, struct sc_size current_size,
++                 struct sc_size content_size, bool within_display_bounds) {
+     if (content_size.width == 0 || content_size.height == 0) {
+         // avoid division by 0
+         return current_size;
+@@ -95,7 +137,7 @@ get_optimal_size(struct sc_size current_size, struct sc_size content_size,
+ 
+     struct sc_size display_size;
+     if (!within_display_bounds ||
+-            !get_preferred_display_bounds(&display_size)) {
++            !get_preferred_display_bounds(screen, &display_size)) {
+         // do not constraint the size
+         window_size = current_size;
+     } else {
+@@ -126,11 +168,12 @@ get_optimal_size(struct sc_size current_size, struct sc_size content_size,
+ // initially, there is no current size, so use the frame size as current size
+ // req_width and req_height, if not 0, are the sizes requested by the user
+ static inline struct sc_size
+-get_initial_optimal_size(struct sc_size content_size, uint16_t req_width,
+-                         uint16_t req_height) {
++get_initial_optimal_size(struct sc_screen *screen, struct sc_size content_size,
++                         uint16_t req_width, uint16_t req_height) {
+     struct sc_size window_size;
+     if (!req_width && !req_height) {
+-        window_size = get_optimal_size(content_size, content_size, true);
++        window_size = get_optimal_size(screen, content_size, content_size,
++                                       true);
+     } else {
+         if (req_width) {
+             window_size.width = req_width;
+@@ -147,6 +190,10 @@ get_initial_optimal_size(struct sc_size content_size, uint16_t req_width,
+                                / content_size.width;
+         }
+     }
++
++    if (screen->custom_chrome) {
++        window_size.height += (uint32_t) sc_screen_chrome_extra_height(screen);
++    }
+     return window_size;
+ }
+ 
+@@ -185,6 +232,14 @@ sc_screen_is_relative_mode(struct sc_screen *screen) {
+     return screen->im.mp && screen->im.mp->relative_mode;
+ }
+ 
++static inline bool
++sc_screen_nav_bar_visible(struct sc_screen *screen) {
++    return screen->custom_chrome && screen->window_shown && screen->video
++        && !screen->camera && screen->controller && screen->im.kp
++        && !screen->is_icon_active && !screen->disconnected
++        && !sc_screen_is_relative_mode(screen);
++}
++
+ static void
+ compute_content_rect(struct sc_size window_size, struct sc_size content_size,
+                      bool is_icon, enum sc_render_fit render_fit,
+@@ -247,9 +302,32 @@ compute_content_rect(struct sc_size window_size, struct sc_size content_size,
+ static void
+ sc_screen_update_content_rect(struct sc_screen *screen) {
+     struct sc_size window_size = sc_sdl_get_window_size(screen->window);
+-    compute_content_rect(window_size, screen->content_size,
++
++    if (!screen->custom_chrome) {
++        compute_content_rect(window_size, screen->content_size,
++                             screen->is_icon_active, screen->render_fit,
++                             &screen->rect);
++        return;
++    }
++
++    float scale = sc_screen_ui_scale(screen);
++    float top = sc_screen_titlebar_active(screen)
++              ? sc_titlebar_height(scale) : 0.f;
++    float bottom = sc_screen_nav_bar_visible(screen)
++                 ? sc_nav_bar_height(scale) : 0.f;
++    float available_height = window_size.height - top - bottom;
++    if (available_height < 1.f) {
++        available_height = 1.f;
++    }
++
++    struct sc_size available = {
++        .width = window_size.width,
++        .height = (int) available_height,
++    };
++    compute_content_rect(available, screen->content_size,
+                          screen->is_icon_active, screen->render_fit,
+                          &screen->rect);
++    screen->rect.y += top;
+ }
+ 
+ // render the texture to the renderer
+@@ -269,13 +347,6 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
+     SDL_SetRenderDrawColor(renderer, bg.r, bg.g, bg.b, 0);
+     sc_sdl_render_clear(renderer);
+ 
+-    SDL_Texture *texture = screen->is_icon_active
+-                         ? screen->icon_tex
+-                         : sc_texture_get(&screen->tex);
+-    if (!texture) {
+-        goto end;
+-    }
+-
+     float scale = SDL_GetWindowPixelDensity(screen->window);
+     if (scale == 0) {
+         // Just in case, but in practice the function can only fail when window
+@@ -284,6 +355,13 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
+         scale = 1;
+     }
+ 
++    SDL_Texture *texture = screen->is_icon_active
++                         ? screen->icon_tex
++                         : sc_texture_get(&screen->tex);
++    if (!texture) {
++        goto end;
++    }
++
+     SDL_FRect geometry = {
+         .x = screen->rect.x * scale,
+         .y = screen->rect.y * scale,
+@@ -340,9 +418,353 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
+     }
+ 
+ end:
++    {
++        struct sc_size window_size = sc_sdl_get_window_size(screen->window);
++        float ui_scale = sc_screen_ui_scale(screen);
++
++        bool nav_visible = sc_screen_nav_bar_visible(screen);
++        sc_nav_bar_render(&screen->nav_bar, renderer, window_size.width,
++                          window_size.height, ui_scale, nav_visible);
++
++        bool titlebar_visible = sc_screen_titlebar_active(screen);
++        sc_titlebar_render(&screen->titlebar, screen->window, renderer,
++                           window_size.width, window_size.height, ui_scale,
++                           titlebar_visible);
++    }
+     sc_sdl_render_present(renderer);
+ }
+ 
++static bool
++sc_screen_handle_nav_bar_event(struct sc_screen *screen, const SDL_Event *event) {
++    struct sc_nav_bar *nb = &screen->nav_bar;
++
++    if (event->type == SDL_EVENT_WINDOW_MOUSE_LEAVE
++            || event->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
++        if (nb->hover != SC_NAV_BAR_ACTION_NONE
++                || nb->pressed != SC_NAV_BAR_ACTION_NONE
++                || nb->pointer_down) {
++            sc_nav_bar_reset(nb);
++            if (screen->window_shown) {
++                sc_screen_render(screen, false);
++            }
++        }
++        return false;
++    }
++
++    if (event->type != SDL_EVENT_MOUSE_MOTION
++            && event->type != SDL_EVENT_MOUSE_BUTTON_DOWN
++            && event->type != SDL_EVENT_MOUSE_BUTTON_UP
++            && event->type != SDL_EVENT_MOUSE_WHEEL) {
++        return false;
++    }
++
++    if (!sc_screen_nav_bar_visible(screen)) {
++        sc_nav_bar_reset(nb);
++        return false;
++    }
++
++    struct sc_size window_size = sc_sdl_get_window_size(screen->window);
++    float ui_scale = sc_screen_ui_scale(screen);
++
++    if (event->type == SDL_EVENT_MOUSE_MOTION) {
++        if (event->motion.which == SDL_TOUCH_MOUSEID) {
++            return false;
++        }
++        int hit = sc_nav_bar_hit_test(event->motion.x, event->motion.y,
++                                      window_size.width, window_size.height,
++                                      ui_scale);
++        if (nb->pointer_down) {
++            if (nb->hover != hit) {
++                nb->hover = hit;
++                sc_screen_render(screen, false);
++            }
++            return true;
++        }
++        if (event->motion.state != 0) {
++            // A click started outside the bar: let the device handle it.
++            if (nb->hover != SC_NAV_BAR_ACTION_NONE) {
++                nb->hover = SC_NAV_BAR_ACTION_NONE;
++                sc_screen_render(screen, false);
++            }
++            return false;
++        }
++        if (hit >= 0) {
++            if (nb->hover != hit) {
++                nb->hover = hit;
++                sc_screen_render(screen, false);
++            }
++            return true;
++        }
++        if (nb->hover != SC_NAV_BAR_ACTION_NONE) {
++            nb->hover = SC_NAV_BAR_ACTION_NONE;
++            sc_screen_render(screen, false);
++        }
++        return false;
++    }
++
++    if (event->type == SDL_EVENT_MOUSE_WHEEL) {
++        if (nb->pointer_down) {
++            return true;
++        }
++        float mx, my;
++        SDL_GetMouseState(&mx, &my);
++        return sc_nav_bar_hit_test(mx, my, window_size.width,
++                                   window_size.height, ui_scale) >= 0;
++    }
++
++    // Mouse button down/up
++    if (event->button.which == SDL_TOUCH_MOUSEID) {
++        return false;
++    }
++    int hit = sc_nav_bar_hit_test(event->button.x, event->button.y,
++                                  window_size.width, window_size.height,
++                                  ui_scale);
++    bool down = event->type == SDL_EVENT_MOUSE_BUTTON_DOWN;
++
++    if (event->button.button != SDL_BUTTON_LEFT) {
++        return hit >= 0 || nb->pointer_down;
++    }
++
++    if (down) {
++        if (hit < 0) {
++            return false;
++        }
++        nb->pointer_down = true;
++        nb->pressed = hit;
++        nb->hover = hit;
++        sc_screen_render(screen, false);
++        return true;
++    }
++
++    if (!nb->pointer_down) {
++        return false;
++    }
++
++    int pressed = nb->pressed;
++    nb->pointer_down = false;
++    nb->pressed = SC_NAV_BAR_ACTION_NONE;
++    nb->hover = hit;
++    sc_screen_render(screen, false);
++    if (hit >= 0 && hit == pressed) {
++        sc_input_manager_press_nav(&screen->im, (enum sc_nav_bar_action) hit);
++    }
++    return true;
++}
++
++static void
++sc_screen_toggle_maximized(struct sc_screen *screen) {
++    SDL_WindowFlags flags = SDL_GetWindowFlags(screen->window);
++    if (flags & SDL_WINDOW_MAXIMIZED) {
++        SDL_RestoreWindow(screen->window);
++    } else if (!(flags & SDL_WINDOW_FULLSCREEN)) {
++        SDL_MaximizeWindow(screen->window);
++    }
++}
++
++static void
++sc_screen_update_audio_icon(struct sc_screen *screen) {
++    sc_titlebar_set_audio_on_pc(&screen->titlebar,
++                                sc_audio_output_is_on_pc(&screen->audio_output));
++}
++
++static void
++sc_screen_toggle_audio_output(struct sc_screen *screen) {
++    if (!sc_audio_output_is_managed(&screen->audio_output)) {
++        LOGW("Audio output toggle is unavailable");
++        return;
++    }
++    if (sc_audio_output_is_on_pc(&screen->audio_output)) {
++        sc_audio_output_stop(&screen->audio_output);
++    } else if (!sc_audio_output_start(&screen->audio_output)) {
++        LOGE("Could not start PC audio playback");
++    }
++    sc_screen_update_audio_icon(screen);
++}
++
++static bool
++sc_screen_handle_titlebar_event(struct sc_screen *screen,
++                                const SDL_Event *event) {
++    struct sc_titlebar *tb = &screen->titlebar;
++    if (!tb->enabled) {
++        return false;
++    }
++
++    if (event->type == SDL_EVENT_WINDOW_MOUSE_LEAVE
++            || event->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
++        if (tb->hover != SC_TITLEBAR_HIT_NONE
++                || tb->pressed != SC_TITLEBAR_HIT_NONE
++                || tb->pointer_down || tb->drag_pending) {
++            sc_titlebar_reset(tb);
++            if (screen->window_shown) {
++                sc_screen_render(screen, false);
++            }
++        }
++        return false;
++    }
++
++    if (event->type != SDL_EVENT_MOUSE_MOTION
++            && event->type != SDL_EVENT_MOUSE_BUTTON_DOWN
++            && event->type != SDL_EVENT_MOUSE_BUTTON_UP
++            && event->type != SDL_EVENT_MOUSE_WHEEL) {
++        return false;
++    }
++
++    if (!sc_screen_titlebar_active(screen)) {
++        sc_titlebar_reset(tb);
++        return false;
++    }
++
++    struct sc_size window_size = sc_sdl_get_window_size(screen->window);
++    float scale = sc_screen_ui_scale(screen);
++
++    if (event->type == SDL_EVENT_MOUSE_MOTION) {
++        if (event->motion.which == SDL_TOUCH_MOUSEID) {
++            return false;
++        }
++        float x = event->motion.x;
++        float y = event->motion.y;
++        if (tb->pointer_down) {
++            if (tb->drag_pending) {
++                float threshold = SC_TITLEBAR_DRAG_THRESHOLD * scale;
++                if (fabsf(x - tb->drag_start_x) > threshold
++                        || fabsf(y - tb->drag_start_y) > threshold) {
++                    sc_titlebar_reset(tb);
++                    sc_titlebar_drag_window(tb);
++                    if (screen->window_shown) {
++                        sc_screen_render(screen, false);
++                    }
++                }
++                return true;
++            }
++            int hit = sc_titlebar_hit_test(tb, x, y, window_size.width,
++                                           window_size.height, scale);
++            int new_hover = (hit >= 0 && hit < SC_TITLEBAR_BUTTON_COUNT)
++                          ? hit : SC_TITLEBAR_HIT_NONE;
++            if (tb->hover != new_hover) {
++                tb->hover = new_hover;
++                sc_screen_render(screen, false);
++            }
++            return true;
++        }
++        if (event->motion.state != 0) {
++            if (tb->hover != SC_TITLEBAR_HIT_NONE) {
++                tb->hover = SC_TITLEBAR_HIT_NONE;
++                sc_screen_render(screen, false);
++            }
++            return false;
++        }
++        int hit = sc_titlebar_hit_test(tb, x, y, window_size.width,
++                                       window_size.height, scale);
++        if (hit == SC_TITLEBAR_HIT_NONE) {
++            if (tb->hover != SC_TITLEBAR_HIT_NONE) {
++                tb->hover = SC_TITLEBAR_HIT_NONE;
++                sc_screen_render(screen, false);
++            }
++            return false;
++        }
++        int new_hover = hit >= 0 ? hit : SC_TITLEBAR_HIT_NONE;
++        if (tb->hover != new_hover) {
++            tb->hover = new_hover;
++            sc_screen_render(screen, false);
++        }
++        return true;
++    }
++
++    if (event->type == SDL_EVENT_MOUSE_WHEEL) {
++        if (tb->pointer_down) {
++            return true;
++        }
++        float mx, my;
++        SDL_GetMouseState(&mx, &my);
++        return sc_titlebar_hit_test(tb, mx, my, window_size.width,
++                                    window_size.height, scale)
++                != SC_TITLEBAR_HIT_NONE;
++    }
++
++    if (event->button.which == SDL_TOUCH_MOUSEID) {
++        return false;
++    }
++
++    float x = event->button.x;
++    float y = event->button.y;
++    int hit = sc_titlebar_hit_test(tb, x, y, window_size.width,
++                                   window_size.height, scale);
++    bool down = event->type == SDL_EVENT_MOUSE_BUTTON_DOWN;
++
++    if (event->button.button != SDL_BUTTON_LEFT) {
++        return hit != SC_TITLEBAR_HIT_NONE || tb->pointer_down;
++    }
++
++    if (down) {
++        if (hit == SC_TITLEBAR_HIT_DRAG && event->button.clicks >= 2) {
++            tb->pointer_down = false;
++            tb->drag_pending = false;
++            tb->pressed = SC_TITLEBAR_HIT_NONE;
++            tb->hover = SC_TITLEBAR_HIT_NONE;
++            sc_screen_toggle_maximized(screen);
++            return true;
++        }
++        if (hit >= 0 && hit < SC_TITLEBAR_BUTTON_COUNT) {
++            tb->pointer_down = true;
++            tb->pressed = hit;
++            tb->hover = hit;
++            tb->drag_pending = false;
++            sc_screen_render(screen, false);
++            return true;
++        }
++        if (hit == SC_TITLEBAR_HIT_DRAG) {
++            tb->pointer_down = true;
++            tb->pressed = SC_TITLEBAR_HIT_NONE;
++            tb->hover = SC_TITLEBAR_HIT_NONE;
++            tb->drag_pending = true;
++            tb->drag_start_x = x;
++            tb->drag_start_y = y;
++            return true;
++        }
++        return false;
++    }
++
++    if (!tb->pointer_down) {
++        return false;
++    }
++
++    bool was_drag = tb->drag_pending;
++    int pressed = tb->pressed;
++    tb->pointer_down = false;
++    tb->drag_pending = false;
++    tb->pressed = SC_TITLEBAR_HIT_NONE;
++    tb->hover = (hit >= 0 && hit < SC_TITLEBAR_BUTTON_COUNT)
++              ? hit : SC_TITLEBAR_HIT_NONE;
++    sc_screen_render(screen, false);
++
++    if (!was_drag && hit >= 0 && hit == pressed) {
++        switch (pressed) {
++            case SC_TITLEBAR_BUTTON_AUDIO:
++                sc_screen_toggle_audio_output(screen);
++                break;
++            case SC_TITLEBAR_BUTTON_PIN:
++                sc_titlebar_toggle_topmost(tb, screen->window);
++                break;
++            case SC_TITLEBAR_BUTTON_MINIMIZE:
++                sc_titlebar_reset(tb);
++                SDL_MinimizeWindow(screen->window);
++                break;
++            case SC_TITLEBAR_BUTTON_MAXIMIZE:
++                sc_titlebar_reset(tb);
++                sc_screen_toggle_maximized(screen);
++                break;
++            case SC_TITLEBAR_BUTTON_CLOSE:
++                sc_titlebar_reset(tb);
++                sc_push_event(SDL_EVENT_QUIT);
++                break;
++        }
++        if (screen->window_shown) {
++            sc_screen_render(screen, false);
++        }
++    }
++    return true;
++}
++
+ static void
+ sc_screen_request_resize_display(struct sc_screen *screen, uint16_t width,
+                                  uint16_t height) {
+@@ -532,6 +954,14 @@ sc_screen_init(struct sc_screen *screen,
+     screen->window_aspect_ratio_lock = params->window_aspect_ratio_lock;
+     screen->render_fit = params->render_fit;
+     screen->flex_display = params->flex_display;
++#ifdef _WIN32
++    screen->custom_chrome = params->video && !params->camera
++                         && params->controller && !params->window_borderless;
++#else
++    screen->custom_chrome = false;
++#endif
++    sc_titlebar_init(&screen->titlebar, screen->custom_chrome,
++                     params->always_on_top);
+ 
+     screen->bg.r = (params->background_color >> 16) & 0xFF;
+     screen->bg.g = (params->background_color >> 8) & 0xFF;
+@@ -577,7 +1007,7 @@ sc_screen_init(struct sc_screen *screen,
+     if (params->always_on_top) {
+         window_flags |= SDL_WINDOW_ALWAYS_ON_TOP;
+     }
+-    if (params->window_borderless) {
++    if (params->window_borderless || screen->custom_chrome) {
+         window_flags |= SDL_WINDOW_BORDERLESS;
+     }
+     if (params->video) {
+@@ -706,6 +1136,12 @@ sc_screen_init(struct sc_screen *screen,
+     };
+ 
+     sc_input_manager_init(&screen->im, &im_params);
++    sc_nav_bar_init(&screen->nav_bar);
++    if (screen->custom_chrome) {
++        if (!sc_titlebar_setup_window(&screen->titlebar, screen->window)) {
++            LOGW("Could not set up custom titlebar/window chrome");
++        }
++    }
+ 
+     // Initialize even if not used for simplicity
+     sc_mouse_capture_init(&screen->mc, screen->window, params->shortcut_mods);
+@@ -746,6 +1182,15 @@ sc_screen_init(struct sc_screen *screen,
+         }
+     }
+ 
++    sc_audio_output_init(&screen->audio_output,
++                         screen->custom_chrome && params->audio_managed,
++                         params->serial);
++    if (sc_audio_output_is_managed(&screen->audio_output)) {
++        LOGI("Audio output toggle enabled; starting PC audio playback");
++        sc_audio_output_start(&screen->audio_output);
++        sc_screen_update_audio_icon(screen);
++    }
++
+     return true;
+ 
+ error_destroy_texture:
+@@ -781,15 +1226,21 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
+     };
+ 
+     struct sc_size window_size =
+-        get_initial_optimal_size(screen->content_size, screen->req.width,
+-                                                       screen->req.height);
+-
++        get_initial_optimal_size(screen, screen->content_size,
++                                 screen->req.width, screen->req.height);
++
++    uint32_t extra = screen->custom_chrome
++                   ? (uint32_t) sc_screen_chrome_extra_height(screen) : 0;
++    struct sc_size video_size = {
++        window_size.width,
++        window_size.height > extra ? window_size.height - extra : 0,
++    };
+     if (screen->flex_display
+-            && window_size.width == screen->content_size.width
+-            && window_size.height == screen->content_size.height) {
++            && video_size.width == screen->content_size.width
++            && video_size.height == screen->content_size.height) {
+         // Avoid sending an unnecessary initial "resize display" request to the
+         // server if the size has not changed.
+-        sc_screen_track_resize(screen, window_size);
++        sc_screen_track_resize(screen, video_size);
+     }
+ 
+     assert(is_windowed(screen));
+@@ -812,6 +1263,7 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
+ 
+ void
+ sc_screen_hide_window(struct sc_screen *screen) {
++    sc_audio_output_stop(&screen->audio_output);
+     sc_sdl_hide_window(screen->window);
+     screen->window_shown = false;
+ }
+@@ -844,6 +1296,10 @@ sc_screen_destroy(struct sc_screen *screen) {
+     if (screen->disconnect_started) {
+         sc_disconnect_destroy(&screen->disconnect);
+     }
++    sc_audio_output_destroy(&screen->audio_output);
++    sc_input_manager_destroy(&screen->im);
++    sc_titlebar_destroy(&screen->titlebar);
++    sc_nav_bar_destroy(&screen->nav_bar);
+     sc_texture_destroy(&screen->tex);
+     av_frame_free(&screen->frame);
+ #ifdef SC_DISPLAY_FORCE_OPENGL_CORE_PROFILE
+@@ -879,16 +1335,25 @@ resize_for_content(struct sc_screen *screen, struct sc_size old_content_size,
+                    struct sc_size new_content_size) {
+     assert(screen->video);
+ 
++    uint32_t extra = screen->custom_chrome
++                   ? (uint32_t) sc_screen_chrome_extra_height(screen) : 0;
++
+     struct sc_size target_size = new_content_size;
+     if (!screen->flex_display) {
+         struct sc_size window_size = sc_sdl_get_window_size(screen->window);
+-        // Scale proportionally
++        uint32_t video_height = window_size.height > extra
++                              ? window_size.height - extra : 0;
++        // Scale proportionally within the area available for the video
+         target_size.width = (uint32_t) window_size.width * target_size.width
+                           / old_content_size.width;
+-        target_size.height = (uint32_t) window_size.height * target_size.height
++        target_size.height = video_height * target_size.height
+                            / old_content_size.height;
+     }
+-    target_size = get_optimal_size(target_size, new_content_size, true);
++    target_size = get_optimal_size(screen, target_size, new_content_size,
++                                   true);
++    if (screen->custom_chrome) {
++        target_size.height += extra;
++    }
+     assert(is_windowed(screen));
+     set_aspect_ratio(screen, new_content_size);
+     sc_sdl_set_window_size(screen->window, target_size);
+@@ -1082,19 +1547,25 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
+     }
+ 
+     struct sc_size window_size = sc_sdl_get_window_size(screen->window);
++    uint32_t extra = screen->custom_chrome
++                   ? (uint32_t) sc_screen_chrome_extra_height(screen) : 0;
+ 
+     if (screen->render_fit == SC_RENDER_FIT_UNSCALED) {
+         struct sc_size content_size = screen->content_size;
++        struct sc_size target_size = {
++            content_size.width,
++            content_size.height + extra,
++        };
+         set_aspect_ratio(screen, content_size);
+-        sc_sdl_set_window_size(screen->window, content_size);
++        sc_sdl_set_window_size(screen->window, target_size);
+ 
+         int32_t x_offset = 0;
+-        if (content_size.width < window_size.width) {
+-            x_offset = (window_size.width - content_size.width) / 2;
++        if (target_size.width < window_size.width) {
++            x_offset = (window_size.width - target_size.width) / 2;
+         }
+         int32_t y_offset = 0;
+-        if (content_size.height < window_size.height) {
+-            y_offset = (window_size.height - content_size.height) / 2;
++        if (target_size.height < window_size.height) {
++            y_offset = (window_size.height - target_size.height) / 2;
+         }
+         assert(x_offset >= 0 && y_offset >= 0);
+         if (x_offset || y_offset) {
+@@ -1113,8 +1584,17 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
+ 
+     struct sc_point point = sc_sdl_get_window_position(screen->window);
+ 
+-    struct sc_size optimal_size =
+-        get_optimal_size(window_size, screen->content_size, false);
++    struct sc_size video_window_size = {
++        window_size.width,
++        window_size.height > extra ? window_size.height - extra : 0,
++    };
++    struct sc_size optimal_video_size =
++        get_optimal_size(screen, video_window_size, screen->content_size,
++                         false);
++    struct sc_size optimal_size = {
++        optimal_video_size.width,
++        optimal_video_size.height + extra,
++    };
+ 
+     // Center the window related to the device screen
+     assert(optimal_size.width <= window_size.width);
+@@ -1141,8 +1621,14 @@ sc_screen_resize_to_pixel_perfect(struct sc_screen *screen) {
+     }
+ 
+     struct sc_size content_size = screen->content_size;
++    uint32_t extra = screen->custom_chrome
++                   ? (uint32_t) sc_screen_chrome_extra_height(screen) : 0;
++    struct sc_size target_size = {
++        content_size.width,
++        content_size.height + extra,
++    };
+     set_aspect_ratio(screen, content_size);
+-    sc_sdl_set_window_size(screen->window, content_size);
++    sc_sdl_set_window_size(screen->window, target_size);
+     LOGD("Resized to pixel-perfect: %ux%u", content_size.width,
+                                             content_size.height);
+ }
+@@ -1196,6 +1682,20 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
+             }
+             return;
+         }
++        case SC_EVENT_TITLEBAR_REDRAW:
++            sc_screen_render(screen, false);
++            return;
++        case SC_EVENT_AUDIO_OUTPUT_CHANGED:
++            if (sc_audio_output_refresh(&screen->audio_output)) {
++                sc_screen_update_audio_icon(screen);
++                if (screen->window_shown) {
++                    sc_screen_render(screen, false);
++                }
++            }
++            return;
++        case SC_EVENT_TEXT_INPUT_FLUSH:
++            sc_input_manager_flush_text_on_timer(&screen->im);
++            return;
+         case SDL_EVENT_WINDOW_EXPOSED:
+             sc_screen_render(screen, true);
+             return;
+@@ -1215,6 +1715,9 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
+         case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+             LOGD("Switched to fullscreen mode");
+             assert(screen->video);
++            if (screen->custom_chrome) {
++                sc_screen_render(screen, true);
++            }
+             return;
+         case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+             LOGD("Switched to windowed mode");
+@@ -1257,6 +1760,14 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
+         return;
+     }
+ 
++    if (sc_screen_handle_titlebar_event(screen, event)) {
++        return;
++    }
++
++    if (sc_screen_handle_nav_bar_event(screen, event)) {
++        return;
++    }
++
+     sc_input_manager_handle_event(&screen->im, event);
+ }
+ 
+@@ -1304,7 +1815,9 @@ sc_screen_handle_disconnection(struct sc_screen *screen) {
+                 sc_screen_interrupt_disconnect(screen);
+                 return;
+             default:
+-                sc_input_manager_handle_event(&screen->im, &event);
++                if (!sc_screen_handle_titlebar_event(screen, &event)) {
++                    sc_input_manager_handle_event(&screen->im, &event);
++                }
+         }
+     }
+ }
+diff --git a/app/src/screen.h b/app/src/screen.h
+index ffa0360..18e2ec9 100644
+--- a/app/src/screen.h
++++ b/app/src/screen.h
+@@ -10,6 +10,7 @@
+ #include <libavutil/frame.h>
+ #include <libavutil/pixfmt.h>
+ 
++#include "audio_output.h"
+ #include "controller.h"
+ #include "coords.h"
+ #include "disconnect.h"
+@@ -17,7 +18,9 @@
+ #include "frame_buffer.h"
+ #include "input_manager.h"
+ #include "mouse_capture.h"
++#include "nav_bar.h"
+ #include "options.h"
++#include "titlebar.h"
+ #include "texture.h"
+ #include "trait/key_processor.h"
+ #include "trait/frame_sink.h"
+@@ -39,6 +42,7 @@ struct sc_screen {
+     bool camera;
+     bool window_aspect_ratio_lock;
+     bool flex_display;
++    bool custom_chrome;
+ 
+     struct sc_controller *controller;
+ 
+@@ -50,6 +54,9 @@ struct sc_screen {
+ 
+     struct sc_texture tex;
+     struct sc_input_manager im;
++    struct sc_nav_bar nav_bar;
++    struct sc_titlebar titlebar;
++    struct sc_audio_output audio_output;
+     struct sc_mouse_capture mc; // only used in mouse relative mode
+     struct sc_fps_counter fps_counter;
+ 
+@@ -131,6 +138,8 @@ struct sc_screen_params {
+ 
+     const char *window_title;
+     bool always_on_top;
++    bool audio_managed;
++    const char *serial;
+ 
+     int16_t window_x; // accepts SC_WINDOW_POSITION_UNDEFINED
+     int16_t window_y; // accepts SC_WINDOW_POSITION_UNDEFINED
+diff --git a/app/src/titlebar.c b/app/src/titlebar.c
+new file mode 100644
+index 0000000..5ec95da
+--- /dev/null
++++ b/app/src/titlebar.c
+@@ -0,0 +1,1009 @@
++#include "titlebar.h"
++
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "events.h"
++#include "icon.h"
++#include "nav_bar.h"
++#include "util/log.h"
++
++#ifdef _WIN32
++# include <windows.h>
++# include <dwmapi.h>
++# ifndef DWMWA_WINDOW_CORNER_PREFERENCE
++#  define DWMWA_WINDOW_CORNER_PREFERENCE 33
++# endif
++# ifndef DWMWCP_ROUND
++#  define DWMWCP_ROUND 2
++# endif
++# ifndef WM_DPICHANGED
++#  define WM_DPICHANGED 0x02E0
++# endif
++#endif
++
++#define SC_TITLEBAR_ICON_TEX_SIZE 64
++
++#ifndef _WIN32
++static bool
++win32_read_light_theme(void) {
++    return true;
++}
++#endif
++
++void
++sc_titlebar_init(struct sc_titlebar *tb, bool enabled, bool always_on_top) {
++    memset(tb, 0, sizeof(*tb));
++    tb->enabled = enabled;
++    tb->visible = false;
++    tb->topmost = always_on_top;
++    tb->audio_on_pc = false;
++    tb->maximized = false;
++    tb->hover = SC_TITLEBAR_HIT_NONE;
++    tb->pressed = SC_TITLEBAR_HIT_NONE;
++    tb->pointer_down = false;
++    tb->drag_pending = false;
++    tb->ui_scale = 1.f;
++    tb->light_theme = true;
++    tb->textures_tried = false;
++    tb->textures_ok = false;
++}
++
++void
++sc_titlebar_reset(struct sc_titlebar *tb) {
++    tb->hover = SC_TITLEBAR_HIT_NONE;
++    tb->pressed = SC_TITLEBAR_HIT_NONE;
++    tb->pointer_down = false;
++    tb->drag_pending = false;
++}
++
++float
++sc_titlebar_height(float ui_scale) {
++    if (ui_scale <= 0) {
++        ui_scale = 1.f;
++    }
++    return SC_TITLEBAR_HEIGHT_POINTS * ui_scale;
++}
++
++float
++sc_titlebar_button_width(float ui_scale) {
++    if (ui_scale <= 0) {
++        ui_scale = 1.f;
++    }
++    return SC_TITLEBAR_BUTTON_WIDTH_POINTS * ui_scale;
++}
++
++int
++sc_titlebar_hit_test(const struct sc_titlebar *tb, float x, float y,
++                     float window_width, float window_height, float ui_scale) {
++    (void) tb;
++    (void) window_height;
++    if (window_width <= 0) {
++        return SC_TITLEBAR_HIT_NONE;
++    }
++    float titlebar_height = sc_titlebar_height(ui_scale);
++    if (y < 0 || y >= titlebar_height) {
++        return SC_TITLEBAR_HIT_NONE;
++    }
++    float button_width = sc_titlebar_button_width(ui_scale);
++    float buttons_left = window_width - SC_TITLEBAR_BUTTON_COUNT * button_width;
++    if (x >= buttons_left && x < window_width) {
++        int index = (int) ((x - buttons_left) / button_width);
++        if (index < 0) {
++            index = 0;
++        } else if (index >= SC_TITLEBAR_BUTTON_COUNT) {
++            index = SC_TITLEBAR_BUTTON_COUNT - 1;
++        }
++        return index;
++    }
++    if (x >= 0) {
++        return SC_TITLEBAR_HIT_DRAG;
++    }
++    return SC_TITLEBAR_HIT_NONE;
++}
++
++bool
++sc_titlebar_is_topmost(const struct sc_titlebar *tb) {
++    return tb->topmost;
++}
++
++/* ------------------------------------------------------------------------- */
++/* Titlebar icon textures (white masks, tinted at render time)               */
++
++static float
++clamp01(float v) {
++    if (v < 0.f) {
++        return 0.f;
++    }
++    if (v > 1.f) {
++        return 1.f;
++    }
++    return v;
++}
++
++static float
++distance_to_segment(float px, float py, float ax, float ay, float bx, float by) {
++    float vx = bx - ax;
++    float vy = by - ay;
++    float wx = px - ax;
++    float wy = py - ay;
++    float len2 = vx * vx + vy * vy;
++    float t = len2 > 0.f ? (wx * vx + wy * vy) / len2 : 0.f;
++    t = clamp01(t);
++    float dx = px - (ax + t * vx);
++    float dy = py - (ay + t * vy);
++    return sqrtf(dx * dx + dy * dy);
++}
++
++static float
++rounded_box_sdf(float px, float py, float cx, float cy, float hx, float hy,
++                float radius) {
++    float qx = fabsf(px - cx) - (hx - radius);
++    float qy = fabsf(py - cy) - (hy - radius);
++    float ox = fmaxf(qx, 0.f);
++    float oy = fmaxf(qy, 0.f);
++    float outside = sqrtf(ox * ox + oy * oy);
++    float inside = fminf(fmaxf(qx, qy), 0.f);
++    return outside + inside - radius;
++}
++
++static float
++stroke_coverage(float sdf, float half_width) {
++    return clamp01(half_width + 0.5f - fabsf(sdf));
++}
++
++static float
++fill_coverage(float sdf) {
++    return clamp01(0.5f - sdf);
++}
++
++static float
++polygon_sdf(const float *points, int count, float px, float py) {
++    float min_dist2 = 1e9f;
++    bool inside = false;
++    int j = count - 1;
++    for (int i = 0; i < count; ++i) {
++        float ax = points[j * 2];
++        float ay = points[j * 2 + 1];
++        float bx = points[i * 2];
++        float by = points[i * 2 + 1];
++        float d = distance_to_segment(px, py, ax, ay, bx, by);
++        float d2 = d * d;
++        if (d2 < min_dist2) {
++            min_dist2 = d2;
++        }
++        if ((ay > py) != (by > py)
++                && px < (bx - ax) * (py - ay) / (by - ay) + ax) {
++            inside = !inside;
++        }
++        j = i;
++    }
++    float dist = sqrtf(min_dist2);
++    return inside ? -dist : dist;
++}
++
++static float
++arc_distance(float px, float py, float cx, float cy, float radius,
++             float half_angle, int segments) {
++    float min_d = 1e9f;
++    float prev_x = 0.f;
++    float prev_y = 0.f;
++    for (int i = 0; i <= segments; ++i) {
++        float angle = -half_angle + 2.f * half_angle * (float) i / segments;
++        float x = cx + radius * cosf(angle);
++        float y = cy + radius * sinf(angle);
++        if (i > 0) {
++            float d = distance_to_segment(px, py, prev_x, prev_y, x, y);
++            if (d < min_d) {
++                min_d = d;
++            }
++        }
++        prev_x = x;
++        prev_y = y;
++    }
++    return min_d;
++}
++
++static float
++titlebar_icon_coverage(int icon, float px, float py) {
++    const float cx = SC_TITLEBAR_ICON_TEX_SIZE * 0.5f;
++    const float cy = SC_TITLEBAR_ICON_TEX_SIZE * 0.5f;
++    const float stroke = 2.8f;
++    const float pi = 3.14159265358979f;
++
++    if (icon == SC_TITLEBAR_ICON_AUDIO_PC) {
++        // Speaker silhouette (body + horn) with two sound waves.
++        static const float speaker[] = {
++            10.f, 25.f, 20.f, 25.f, 36.f, 13.f,
++            36.f, 51.f, 20.f, 39.f, 10.f, 39.f,
++        };
++        float sdf = polygon_sdf(speaker, 6, px, py);
++        float speaker_cov = stroke_coverage(sdf, stroke);
++        float half_angle = 48.f * pi / 180.f;
++        float d1 = arc_distance(px, py, 30.f, 32.f, 12.5f,
++                                half_angle, 10);
++        float d2 = arc_distance(px, py, 30.f, 32.f, 20.5f,
++                                half_angle, 10);
++        float d = fminf(d1, d2);
++        float waves_cov = clamp01(stroke + 0.5f - d);
++        return fmaxf(speaker_cov, waves_cov);
++    }
++    if (icon == SC_TITLEBAR_ICON_AUDIO_PHONE) {
++        // Smartphone outline with sound waves coming from the device.
++        float sdf = rounded_box_sdf(px, py, 24.f, 32.f, 8.5f, 16.5f, 3.f);
++        float phone_cov = stroke_coverage(sdf, stroke);
++        float half_angle = 45.f * pi / 180.f;
++        float d1 = arc_distance(px, py, 33.f, 32.f, 9.f,
++                                half_angle, 10);
++        float d2 = arc_distance(px, py, 33.f, 32.f, 16.f,
++                                half_angle, 10);
++        float d = fminf(d1, d2);
++        float waves_cov = clamp01(stroke + 0.5f - d);
++        return fmaxf(phone_cov, waves_cov);
++    }
++
++    if (icon == SC_TITLEBAR_ICON_MINIMIZE) {
++        float d = distance_to_segment(px, py, 11.f, cy, 53.f, cy);
++        return clamp01(stroke + 0.5f - d);
++    }
++    if (icon == SC_TITLEBAR_ICON_CLOSE) {
++        float d1 = distance_to_segment(px, py, 17.f, 17.f, 47.f, 47.f);
++        float d2 = distance_to_segment(px, py, 47.f, 17.f, 17.f, 47.f);
++        float d = fminf(d1, d2);
++        return clamp01(stroke + 0.5f - d);
++    }
++    if (icon == SC_TITLEBAR_ICON_MAXIMIZE) {
++        float sdf = rounded_box_sdf(px, py, cx, cy, 17.5f, 17.5f, 1.5f);
++        return stroke_coverage(sdf, stroke);
++    }
++    if (icon == SC_TITLEBAR_ICON_RESTORE) {
++        float back = rounded_box_sdf(px, py, 26.5f, 26.5f, 14.f, 14.f, 1.5f);
++        float front = rounded_box_sdf(px, py, 37.5f, 37.5f, 14.f, 14.f, 1.5f);
++        float back_cov = stroke_coverage(back, stroke);
++        float front_cov = stroke_coverage(front, stroke);
++        float front_inside = clamp01(0.5f - front);
++        float alpha = fmaxf(front_cov, back_cov * (1.f - front_inside));
++        return alpha;
++    }
++
++    // Pushpin, rotated 35 degrees, needle pointing down-left.
++    const float angle = 35.f * pi / 180.f;
++    float c = cosf(angle);
++    float s = sinf(angle);
++    float dx = px - cx;
++    float dy = py - cy;
++    float lx = c * dx + s * dy;
++    float ly = -s * dx + c * dy;
++
++    float head = rounded_box_sdf(lx, ly, 0.f, -16.f, 11.5f, 4.5f, 3.5f);
++    float neck = rounded_box_sdf(lx, ly, 0.f, -7.f, 4.f, 6.f, 1.5f);
++    float flange = rounded_box_sdf(lx, ly, 0.f, 1.5f, 10.f, 3.f, 2.5f);
++    float needle = distance_to_segment(lx, ly, 0.f, 4.5f, 0.f, 22.f) - 1.8f;
++    float sdf = fminf(fminf(head, neck), fminf(flange, needle));
++
++    if (icon == SC_TITLEBAR_ICON_PIN_SOLID) {
++        return fill_coverage(sdf);
++    }
++    return stroke_coverage(sdf, stroke);
++}
++
++static SDL_Texture *
++create_icon_texture(SDL_Renderer *renderer, int icon) {
++    const int size = SC_TITLEBAR_ICON_TEX_SIZE;
++    SDL_Surface *surface = SDL_CreateSurface(size, size, SDL_PIXELFORMAT_ARGB8888);
++    if (!surface) {
++        LOGW("Could not create titlebar icon surface: %s", SDL_GetError());
++        return NULL;
++    }
++    if (!SDL_LockSurface(surface)) {
++        LOGW("Could not lock titlebar icon surface: %s", SDL_GetError());
++        SDL_DestroySurface(surface);
++        return NULL;
++    }
++    Uint32 *pixels = surface->pixels;
++    int pitch = surface->pitch / 4;
++    for (int y = 0; y < size; ++y) {
++        for (int x = 0; x < size; ++x) {
++            float coverage = titlebar_icon_coverage(icon, x + 0.5f, y + 0.5f);
++            Uint8 alpha = (Uint8) (coverage * 255.f + 0.5f);
++            // White mask, tinted by SDL_SetTextureColorMod() at render time.
++            pixels[y * pitch + x] = ((Uint32) alpha << 24)
++                                  | ((Uint32) 255 << 16)
++                                  | ((Uint32) 255 << 8)
++                                  | 255;
++        }
++    }
++    SDL_UnlockSurface(surface);
++
++    SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, surface);
++    SDL_DestroySurface(surface);
++    if (!texture) {
++        LOGW("Could not create titlebar icon texture: %s", SDL_GetError());
++        return NULL;
++    }
++    SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
++    SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR);
++    return texture;
++}
++
++static void
++destroy_title_texture(struct sc_titlebar *tb) {
++    if (tb->title_tex) {
++        SDL_DestroyTexture(tb->title_tex);
++        tb->title_tex = NULL;
++    }
++    free(tb->title_cache);
++    tb->title_cache = NULL;
++    tb->title_tex_width = 0;
++    tb->title_tex_height = 0;
++}
++
++static bool
++ensure_icon_textures(struct sc_titlebar *tb, SDL_Renderer *renderer) {
++    if (tb->textures_tried) {
++        return tb->textures_ok;
++    }
++    tb->textures_tried = true;
++    tb->textures_ok = true;
++
++    for (int i = 0; i < SC_TITLEBAR_ICON_COUNT; ++i) {
++        tb->icons[i] = create_icon_texture(renderer, i);
++        if (!tb->icons[i]) {
++            tb->textures_ok = false;
++            break;
++        }
++    }
++
++    SDL_Surface *icon = sc_icon_load(SC_ICON_FILENAME_SCRCPY);
++    if (icon) {
++        tb->app_icon_tex = SDL_CreateTextureFromSurface(renderer, icon);
++        sc_icon_destroy(icon);
++        if (tb->app_icon_tex) {
++            SDL_SetTextureScaleMode(tb->app_icon_tex, SDL_SCALEMODE_LINEAR);
++        }
++    }
++    return tb->textures_ok;
++}
++
++/* ------------------------------------------------------------------------- */
++/* Win32 helpers: theme, DPI, title text via GDI, subclassed window proc     */
++
++#ifdef _WIN32
++
++typedef UINT (WINAPI *sc_get_dpi_for_window_fn)(HWND);
++
++static UINT
++win32_get_dpi_for_window(HWND hwnd) {
++    static sc_get_dpi_for_window_fn fn;
++    static bool tried;
++    if (!tried) {
++        tried = true;
++        HMODULE user32 = GetModuleHandleW(L"user32.dll");
++        if (user32) {
++            fn = (sc_get_dpi_for_window_fn) (void *)
++                GetProcAddress(user32, "GetDpiForWindow");
++        }
++    }
++    if (fn && hwnd) {
++        UINT dpi = fn(hwnd);
++        if (dpi >= 72) {
++            return dpi;
++        }
++    }
++    HDC dc = GetDC(hwnd);
++    int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
++    if (dc) {
++        ReleaseDC(hwnd, dc);
++    }
++    return dpi >= 72 ? (UINT) dpi : 96;
++}
++
++static bool
++win32_read_light_theme(void) {
++    DWORD value = 1;
++    DWORD size = sizeof(value);
++    LONG res = RegGetValueW(HKEY_CURRENT_USER,
++        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
++        L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &value, &size);
++    if (res == ERROR_SUCCESS) {
++        return value != 0;
++    }
++    return true;
++}
++
++static HWND
++win32_window_hwnd(SDL_Window *window) {
++    SDL_PropertiesID props = SDL_GetWindowProperties(window);
++    return (HWND) SDL_GetPointerProperty(props,
++        SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
++}
++
++static SDL_Texture *
++create_title_texture(SDL_Renderer *renderer, const char *title, int width,
++                     int height, COLORREF bg_color, COLORREF fg_color) {
++    if (width <= 4 || height <= 4) {
++        return NULL;
++    }
++
++    int wlen = MultiByteToWideChar(CP_UTF8, 0, title ? title : "", -1,
++                                   NULL, 0);
++    if (wlen < 0) {
++        wlen = 0;
++    }
++    wchar_t *wide = (wchar_t *) malloc((size_t) (wlen + 1) * sizeof(wchar_t));
++    if (!wide) {
++        return NULL;
++    }
++    if (wlen > 0) {
++        MultiByteToWideChar(CP_UTF8, 0, title ? title : "", -1, wide, wlen);
++        wide[wlen - 1] = L'\0';
++    } else {
++        wide[0] = L'\0';
++    }
++
++    HDC screen_dc = GetDC(NULL);
++    HDC mem_dc = screen_dc ? CreateCompatibleDC(screen_dc) : NULL;
++    if (!mem_dc) {
++        if (screen_dc) {
++            ReleaseDC(NULL, screen_dc);
++        }
++        free(wide);
++        return NULL;
++    }
++
++    BITMAPINFO bmi;
++    memset(&bmi, 0, sizeof(bmi));
++    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++    bmi.bmiHeader.biWidth = width;
++    bmi.bmiHeader.biHeight = -height; // top-down
++    bmi.bmiHeader.biPlanes = 1;
++    bmi.bmiHeader.biBitCount = 32;
++    bmi.bmiHeader.biCompression = BI_RGB;
++
++    void *bits = NULL;
++    HBITMAP bitmap = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits,
++                                      NULL, 0);
++    if (!bitmap || !bits) {
++        DeleteDC(mem_dc);
++        ReleaseDC(NULL, screen_dc);
++        free(wide);
++        return NULL;
++    }
++
++    HGDIOBJ old_bitmap = SelectObject(mem_dc, bitmap);
++    RECT rc = { 0, 0, width, height };
++    HBRUSH brush = CreateSolidBrush(bg_color);
++    FillRect(mem_dc, &rc, brush);
++    DeleteObject(brush);
++
++    int font_height = (int) (height * 0.40f + 0.5f);
++    if (font_height < 11) {
++        font_height = 11;
++    }
++    HFONT font = CreateFontW(-font_height, 0, 0, 0, FW_NORMAL, FALSE, FALSE,
++                             FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
++                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
++                             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
++    HGDIOBJ old_font = SelectObject(mem_dc, font);
++    SetBkMode(mem_dc, TRANSPARENT);
++    SetTextColor(mem_dc, fg_color);
++    RECT text_rc = { 0, 0, width, height };
++    DrawTextW(mem_dc, wide, -1, &text_rc,
++              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
++              | DT_NOPREFIX);
++
++    SDL_Surface *surface = SDL_CreateSurface(width, height,
++                                             SDL_PIXELFORMAT_ARGB8888);
++    if (surface && SDL_LockSurface(surface)) {
++        const Uint8 *src = (const Uint8 *) bits;
++        Uint8 *dst = (Uint8 *) surface->pixels;
++        int src_pitch = width * 4;
++        for (int y = 0; y < height; ++y) {
++            memcpy(dst + (size_t) y * surface->pitch,
++                   src + (size_t) y * src_pitch,
++                   (size_t) width * 4);
++        }
++        // The GDI DIB has no meaningful alpha byte; make it opaque.
++        for (int y = 0; y < height; ++y) {
++            Uint32 *row = (Uint32 *) (dst + (size_t) y * surface->pitch);
++            for (int x = 0; x < width; ++x) {
++                row[x] |= 0xFF000000u;
++            }
++        }
++        SDL_UnlockSurface(surface);
++    }
++
++    SDL_Texture *texture = NULL;
++    if (surface) {
++        texture = SDL_CreateTextureFromSurface(renderer, surface);
++        SDL_DestroySurface(surface);
++    }
++
++    SelectObject(mem_dc, old_font);
++    DeleteObject(font);
++    SelectObject(mem_dc, old_bitmap);
++    DeleteObject(bitmap);
++    DeleteDC(mem_dc);
++    ReleaseDC(NULL, screen_dc);
++    free(wide);
++
++    return texture;
++}
++
++static bool
++ensure_title_texture(struct sc_titlebar *tb, SDL_Window *window,
++                     SDL_Renderer *renderer, float window_width,
++                     float ui_scale) {
++    const char *title = SDL_GetWindowTitle(window);
++    if (!title) {
++        title = "";
++    }
++
++    float titlebar_height = sc_titlebar_height(ui_scale);
++    float button_width = sc_titlebar_button_width(ui_scale);
++    float buttons_left = window_width
++                       - SC_TITLEBAR_BUTTON_COUNT * button_width;
++    float padding = 10.f * ui_scale;
++    float icon_size = 16.f * ui_scale;
++    float text_x = padding + (tb->app_icon_tex ? icon_size + 8.f * ui_scale
++                                               : 0.f);
++    int text_width = (int) (buttons_left - text_x - 8.f * ui_scale);
++    int text_height = (int) titlebar_height;
++
++    if (text_width <= 4 || text_height <= 4) {
++        return false;
++    }
++
++    bool same_title = tb->title_cache && strcmp(tb->title_cache, title) == 0;
++    if (tb->title_tex && same_title && tb->title_tex_width == text_width
++            && tb->title_tex_height == text_height
++            && tb->title_tex_scale == ui_scale) {
++        return true;
++    }
++
++    destroy_title_texture(tb);
++    tb->title_cache = strdup(title);
++    if (!tb->title_cache) {
++        return false;
++    }
++
++    COLORREF bg = tb->light_theme ? RGB(243, 243, 243) : RGB(32, 32, 32);
++    COLORREF fg = tb->light_theme ? RGB(28, 28, 30) : RGB(255, 255, 255);
++    tb->title_tex = create_title_texture(renderer, title, text_width,
++                                         text_height, bg, fg);
++    if (!tb->title_tex) {
++        return false;
++    }
++    tb->title_tex_width = text_width;
++    tb->title_tex_height = text_height;
++    tb->title_tex_scale = ui_scale;
++    return true;
++}
++
++static LRESULT CALLBACK
++titlebar_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
++    struct sc_titlebar *tb = (struct sc_titlebar *)
++        GetPropW(hwnd, L"scrcpy_titlebar");
++    if (!tb || !tb->old_wndproc) {
++        return DefWindowProcW(hwnd, msg, wparam, lparam);
++    }
++
++    switch (msg) {
++        case WM_NCCALCSIZE:
++            if (wparam) {
++                return 0;
++            }
++            break;
++        case WM_NCHITTEST: {
++            if (!tb->visible) {
++                return HTCLIENT;
++            }
++            RECT rc;
++            if (!GetClientRect(hwnd, &rc)) {
++                return HTCLIENT;
++            }
++            POINT pt = {
++                (short) LOWORD(lparam),
++                (short) HIWORD(lparam),
++            };
++            ScreenToClient(hwnd, &pt);
++            float scale = tb->ui_scale > 0 ? tb->ui_scale : 1.f;
++            float title_h = sc_titlebar_height(scale);
++            float btn_w = sc_titlebar_button_width(scale);
++
++            // Titlebar buttons always receive client mouse events.
++            if (pt.y >= 0 && pt.y < title_h
++                    && pt.x >= rc.right - SC_TITLEBAR_BUTTON_COUNT * btn_w) {
++                return HTCLIENT;
++            }
++
++            if (!IsZoomed(hwnd) && !(GetWindowLongPtrW(hwnd, GWL_STYLE)
++                                     & WS_MAXIMIZE)) {
++                float border = 6.f * scale;
++                bool left = pt.x < border;
++                bool right = pt.x >= rc.right - border;
++                bool top = pt.y < border;
++                bool bottom = pt.y >= rc.bottom - border;
++                if (top && left) {
++                    return HTTOPLEFT;
++                }
++                if (top && right) {
++                    return HTTOPRIGHT;
++                }
++                if (bottom && left) {
++                    return HTBOTTOMLEFT;
++                }
++                if (bottom && right) {
++                    return HTBOTTOMRIGHT;
++                }
++                if (left) {
++                    return HTLEFT;
++                }
++                if (right) {
++                    return HTRIGHT;
++                }
++                if (top) {
++                    return HTTOP;
++                }
++                if (bottom) {
++                    return HTBOTTOM;
++                }
++            }
++            return HTCLIENT;
++        }
++        case WM_GETMINMAXINFO: {
++            LRESULT res = CallWindowProcW((WNDPROC) tb->old_wndproc, hwnd,
++                                          msg, wparam, lparam);
++            if (tb->visible) {
++                MINMAXINFO *mmi = (MINMAXINFO *) lparam;
++                float scale = tb->ui_scale > 0 ? tb->ui_scale : 1.f;
++                mmi->ptMinTrackSize.x = (LONG) (320.f * scale);
++                mmi->ptMinTrackSize.y = (LONG) ((SC_TITLEBAR_HEIGHT_POINTS
++                    + SC_NAV_BAR_HEIGHT_POINTS + 120.f) * scale);
++
++                HMONITOR mon = MonitorFromWindow(hwnd,
++                                                 MONITOR_DEFAULTTONEAREST);
++                MONITORINFO mi;
++                mi.cbSize = sizeof(mi);
++                if (mon && GetMonitorInfoW(mon, &mi)) {
++                    mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
++                    mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
++                    mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
++                    mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
++                }
++            }
++            return res;
++        }
++        case WM_WINDOWPOSCHANGED: {
++            LRESULT res = CallWindowProcW((WNDPROC) tb->old_wndproc, hwnd,
++                                          msg, wparam, lparam);
++            sc_titlebar_win32_update_state(tb);
++            return res;
++        }
++        case WM_SIZE:
++            break; // forward and update state below
++        case WM_DPICHANGED:
++        case WM_SETTINGCHANGE: {
++            LRESULT res = CallWindowProcW((WNDPROC) tb->old_wndproc, hwnd,
++                                          msg, wparam, lparam);
++            if (msg == WM_SETTINGCHANGE) {
++                tb->theme_dirty = true;
++            }
++            sc_push_event(SC_EVENT_TITLEBAR_REDRAW);
++            return res;
++        }
++        default:
++            return CallWindowProcW((WNDPROC) tb->old_wndproc, hwnd, msg,
++                                   wparam, lparam);
++    }
++
++    LRESULT res = CallWindowProcW((WNDPROC) tb->old_wndproc, hwnd, msg,
++                                  wparam, lparam);
++    if (msg == WM_SIZE) {
++        sc_titlebar_win32_update_state(tb);
++    }
++    return res;
++}
++
++void
++sc_titlebar_win32_update_state(struct sc_titlebar *tb) {
++    if (!tb || !tb->hwnd) {
++        return;
++    }
++    HWND hwnd = (HWND) tb->hwnd;
++    bool topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
++    bool maximized = IsZoomed(hwnd) != 0;
++    if (topmost != tb->topmost || maximized != tb->maximized) {
++        tb->topmost = topmost;
++        tb->maximized = maximized;
++        sc_push_event(SC_EVENT_TITLEBAR_REDRAW);
++    }
++}
++
++#endif // _WIN32
++
++float
++sc_titlebar_get_scale(SDL_Window *window) {
++#ifdef _WIN32
++    if (window) {
++        HWND hwnd = win32_window_hwnd(window);
++        if (hwnd) {
++            UINT dpi = win32_get_dpi_for_window(hwnd);
++            return (float) dpi / 96.f;
++        }
++    }
++#endif
++    float density = window ? SDL_GetWindowPixelDensity(window) : 0.f;
++    return density > 0 ? density : 1.f;
++}
++
++bool
++sc_titlebar_setup_window(struct sc_titlebar *tb, SDL_Window *window) {
++#ifdef _WIN32
++    if (!tb->enabled || !window) {
++        return false;
++    }
++    HWND hwnd = win32_window_hwnd(window);
++    if (!hwnd) {
++        LOGW("Could not get Win32 HWND for titlebar");
++        return false;
++    }
++
++    tb->hwnd = hwnd;
++    tb->ui_scale = sc_titlebar_get_scale(window);
++    tb->light_theme = win32_read_light_theme();
++
++    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
++    style &= ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME
++               | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CHILD);
++    style |= WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
++           | WS_SYSMENU | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
++    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
++
++    LONG_PTR exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
++    exstyle |= WS_EX_APPWINDOW;
++    exstyle &= ~(WS_EX_TOOLWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE
++                 | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE);
++    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exstyle);
++
++    DWORD corner = DWMWCP_ROUND;
++    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner,
++                          sizeof(corner));
++
++    SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
++                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
++                 | SWP_FRAMECHANGED);
++
++    SetPropW(hwnd, L"scrcpy_titlebar", (HANDLE) tb);
++    tb->old_wndproc = (void *) SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
++                                                 (LONG_PTR) titlebar_wndproc);
++    if (!tb->old_wndproc) {
++        LOGW("Could not subclass scrcpy window for custom titlebar");
++        RemovePropW(hwnd, L"scrcpy_titlebar");
++        tb->hwnd = NULL;
++        return false;
++    }
++
++    tb->topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
++    tb->maximized = IsZoomed(hwnd) != 0;
++    return true;
++#else
++    (void) tb;
++    (void) window;
++    return false;
++#endif
++}
++
++void
++sc_titlebar_destroy(struct sc_titlebar *tb) {
++#ifdef _WIN32
++    if (tb->hwnd && tb->old_wndproc) {
++        HWND hwnd = (HWND) tb->hwnd;
++        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR) tb->old_wndproc);
++        RemovePropW(hwnd, L"scrcpy_titlebar");
++    }
++#endif
++    tb->hwnd = NULL;
++    tb->old_wndproc = NULL;
++
++    for (int i = 0; i < SC_TITLEBAR_ICON_COUNT; ++i) {
++        if (tb->icons[i]) {
++            SDL_DestroyTexture(tb->icons[i]);
++            tb->icons[i] = NULL;
++        }
++    }
++    if (tb->app_icon_tex) {
++        SDL_DestroyTexture(tb->app_icon_tex);
++        tb->app_icon_tex = NULL;
++    }
++    destroy_title_texture(tb);
++}
++
++/* ------------------------------------------------------------------------- */
++/* Rendering                                                                 */
++
++void
++sc_titlebar_render(struct sc_titlebar *tb, SDL_Window *window,
++                   SDL_Renderer *renderer, float window_width,
++                   float window_height, float ui_scale, bool visible) {
++    (void) window_height;
++    if (!visible || !tb->enabled) {
++        sc_titlebar_reset(tb);
++        tb->visible = false;
++        return;
++    }
++    if (window_width <= 0 || ui_scale <= 0) {
++        return;
++    }
++
++    tb->visible = true;
++    tb->ui_scale = ui_scale;
++
++    if (!tb->textures_tried) {
++        ensure_icon_textures(tb, renderer);
++    }
++    if (tb->theme_dirty) {
++        tb->theme_dirty = false;
++        tb->light_theme = win32_read_light_theme();
++        destroy_title_texture(tb);
++    }
++
++    float title_h = sc_titlebar_height(ui_scale);
++    float button_w = sc_titlebar_button_width(ui_scale);
++    float buttons_left = window_width
++                       - SC_TITLEBAR_BUTTON_COUNT * button_w;
++    if (buttons_left < 0) {
++        buttons_left = 0;
++    }
++
++    SDL_Color bg = tb->light_theme ? (SDL_Color) { 243, 243, 243, 255 }
++                                   : (SDL_Color) { 32, 32, 32, 255 };
++    SDL_Color fg = tb->light_theme ? (SDL_Color) { 28, 28, 30, 255 }
++                                   : (SDL_Color) { 255, 255, 255, 255 };
++
++    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
++    SDL_SetRenderDrawColor(renderer, bg.r, bg.g, bg.b, 255);
++    SDL_FRect bar_rect = { 0, 0, window_width, title_h };
++    SDL_RenderFillRect(renderer, &bar_rect);
++
++    // Application icon.
++    float padding = 10.f * ui_scale;
++    float icon_size = 16.f * ui_scale;
++    float text_x = padding;
++    if (tb->app_icon_tex) {
++        SDL_FRect icon_rect = {
++            padding,
++            (title_h - icon_size) / 2.f,
++            icon_size,
++            icon_size,
++        };
++        SDL_RenderTexture(renderer, tb->app_icon_tex, NULL, &icon_rect);
++        text_x += icon_size + 8.f * ui_scale;
++    }
++
++    if (ensure_title_texture(tb, window, renderer, window_width, ui_scale)) {
++        SDL_FRect text_rect = {
++            text_x,
++            0,
++            (float) tb->title_tex_width,
++            (float) tb->title_tex_height,
++        };
++        SDL_RenderTexture(renderer, tb->title_tex, NULL, &text_rect);
++    }
++
++    // Button hover/pressed background.
++    int active = tb->pressed >= 0 ? tb->pressed : tb->hover;
++    if (active >= 0 && active < SC_TITLEBAR_BUTTON_COUNT) {
++        SDL_FRect cell = {
++            buttons_left + active * button_w,
++            0,
++            button_w,
++            title_h,
++        };
++        if (active == SC_TITLEBAR_BUTTON_CLOSE) {
++            if (tb->pressed == SC_TITLEBAR_BUTTON_CLOSE) {
++                SDL_SetRenderDrawColor(renderer, 178, 38, 26, 255);
++            } else {
++                SDL_SetRenderDrawColor(renderer, 196, 43, 28, 255);
++            }
++        } else {
++            Uint8 alpha = tb->pressed >= 0 ? 42 : 24;
++            Uint8 c = tb->light_theme ? 0 : 255;
++            SDL_SetRenderDrawColor(renderer, c, c, c, alpha);
++        }
++        SDL_RenderFillRect(renderer, &cell);
++    }
++
++    // Bottom divider line.
++    SDL_FRect divider = { 0, title_h - 1.f, window_width, 1.f };
++    if (tb->light_theme) {
++        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 28);
++    } else {
++        SDL_SetRenderDrawColor(renderer, 255, 255, 255, 22);
++    }
++    SDL_RenderFillRect(renderer, &divider);
++
++    if (tb->textures_tried && tb->textures_ok) {
++        float icon_dest = 16.f * ui_scale;
++        for (int i = 0; i < SC_TITLEBAR_BUTTON_COUNT; ++i) {
++            int icon_index;
++            bool white_icon = false;
++            if (i == SC_TITLEBAR_BUTTON_AUDIO) {
++                icon_index = tb->audio_on_pc ? SC_TITLEBAR_ICON_AUDIO_PC
++                                             : SC_TITLEBAR_ICON_AUDIO_PHONE;
++            } else if (i == SC_TITLEBAR_BUTTON_PIN) {
++                icon_index = tb->topmost ? SC_TITLEBAR_ICON_PIN_SOLID
++                                         : SC_TITLEBAR_ICON_PIN_OUTLINE;
++            } else if (i == SC_TITLEBAR_BUTTON_MINIMIZE) {
++                icon_index = SC_TITLEBAR_ICON_MINIMIZE;
++            } else if (i == SC_TITLEBAR_BUTTON_MAXIMIZE) {
++                icon_index = tb->maximized ? SC_TITLEBAR_ICON_RESTORE
++                                           : SC_TITLEBAR_ICON_MAXIMIZE;
++            } else {
++                icon_index = SC_TITLEBAR_ICON_CLOSE;
++                white_icon = (active == SC_TITLEBAR_BUTTON_CLOSE);
++            }
++
++            SDL_Texture *tex = tb->icons[icon_index];
++            if (!tex) {
++                continue;
++            }
++            if (white_icon) {
++                SDL_SetTextureColorMod(tex, 255, 255, 255);
++            } else {
++                SDL_SetTextureColorMod(tex, fg.r, fg.g, fg.b);
++            }
++            SDL_FRect dst = {
++                buttons_left + (i + 0.5f) * button_w - icon_dest / 2.f,
++                (title_h - icon_dest) / 2.f,
++                icon_dest,
++                icon_dest,
++            };
++            SDL_RenderTexture(renderer, tex, NULL, &dst);
++        }
++    }
++}
++
++bool
++sc_titlebar_toggle_topmost(struct sc_titlebar *tb, SDL_Window *window) {
++    bool target = !tb->topmost;
++#ifdef _WIN32
++    if (tb->hwnd) {
++        HWND hwnd = (HWND) tb->hwnd;
++        SetWindowPos(hwnd, target ? HWND_TOPMOST : HWND_NOTOPMOST,
++                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
++        tb->topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
++                       & WS_EX_TOPMOST) != 0;
++        return tb->topmost;
++    }
++#endif
++    if (window && SDL_SetWindowAlwaysOnTop(window, target)) {
++        tb->topmost = target;
++    }
++    return tb->topmost;
++}
++
++void
++sc_titlebar_set_audio_on_pc(struct sc_titlebar *tb, bool on_pc) {
++    tb->audio_on_pc = on_pc;
++}
++
++void
++sc_titlebar_drag_window(struct sc_titlebar *tb) {
++#ifdef _WIN32
++    if (!tb->hwnd) {
++        return;
++    }
++    POINT pt;
++    if (!GetCursorPos(&pt)) {
++        return;
++    }
++    HWND hwnd = (HWND) tb->hwnd;
++    ReleaseCapture();
++    SendMessageW(hwnd, WM_NCLBUTTONDOWN, (WPARAM) HTCAPTION,
++                 MAKELPARAM(pt.x, pt.y));
++#else
++    (void) tb;
++#endif
++}
+diff --git a/app/src/titlebar.h b/app/src/titlebar.h
+new file mode 100644
+index 0000000..bbdabca
+--- /dev/null
++++ b/app/src/titlebar.h
+@@ -0,0 +1,112 @@
++#ifndef SC_TITLEBAR_H
++#define SC_TITLEBAR_H
++
++#include "common.h"
++
++#include <stdbool.h>
++#include <SDL3/SDL.h>
++
++#define SC_TITLEBAR_HEIGHT_POINTS 30.f
++#define SC_TITLEBAR_BUTTON_WIDTH_POINTS 46.f
++#define SC_TITLEBAR_DRAG_THRESHOLD 4.f
++
++enum sc_titlebar_button {
++    SC_TITLEBAR_BUTTON_AUDIO = 0,
++    SC_TITLEBAR_BUTTON_PIN = 1,
++    SC_TITLEBAR_BUTTON_MINIMIZE = 2,
++    SC_TITLEBAR_BUTTON_MAXIMIZE = 3,
++    SC_TITLEBAR_BUTTON_CLOSE = 4,
++    SC_TITLEBAR_BUTTON_COUNT = 5,
++};
++
++#define SC_TITLEBAR_HIT_NONE (-1)
++#define SC_TITLEBAR_HIT_DRAG (-2)
++
++enum sc_titlebar_icon {
++    SC_TITLEBAR_ICON_AUDIO_PC = 0,
++    SC_TITLEBAR_ICON_AUDIO_PHONE = 1,
++    SC_TITLEBAR_ICON_PIN_OUTLINE = 2,
++    SC_TITLEBAR_ICON_PIN_SOLID = 3,
++    SC_TITLEBAR_ICON_MINIMIZE = 4,
++    SC_TITLEBAR_ICON_MAXIMIZE = 5,
++    SC_TITLEBAR_ICON_RESTORE = 6,
++    SC_TITLEBAR_ICON_CLOSE = 7,
++    SC_TITLEBAR_ICON_COUNT = 8,
++};
++
++struct sc_titlebar {
++    bool enabled;
++    bool visible;
++    bool topmost;
++    bool audio_on_pc;
++    bool maximized;
++    bool light_theme;
++    bool theme_dirty;
++    int hover;
++    int pressed;
++    bool pointer_down;
++    bool drag_pending;
++    float drag_start_x;
++    float drag_start_y;
++    float ui_scale;
++    void *hwnd;
++    void *old_wndproc;
++    SDL_Texture *icons[SC_TITLEBAR_ICON_COUNT];
++    SDL_Texture *app_icon_tex;
++    SDL_Texture *title_tex;
++    int title_tex_width;
++    int title_tex_height;
++    float title_tex_scale;
++    char *title_cache;
++    bool textures_tried;
++    bool textures_ok;
++};
++
++void
++sc_titlebar_init(struct sc_titlebar *tb, bool enabled, bool always_on_top);
++
++bool
++sc_titlebar_setup_window(struct sc_titlebar *tb, SDL_Window *window);
++
++void
++sc_titlebar_destroy(struct sc_titlebar *tb);
++
++void
++sc_titlebar_reset(struct sc_titlebar *tb);
++
++float
++sc_titlebar_get_scale(SDL_Window *window);
++
++float
++sc_titlebar_height(float ui_scale);
++
++float
++sc_titlebar_button_width(float ui_scale);
++
++int
++sc_titlebar_hit_test(const struct sc_titlebar *tb, float x, float y,
++                     float window_width, float window_height, float ui_scale);
++
++void
++sc_titlebar_render(struct sc_titlebar *tb, SDL_Window *window,
++                   SDL_Renderer *renderer, float window_width,
++                   float window_height, float ui_scale, bool visible);
++
++bool
++sc_titlebar_is_topmost(const struct sc_titlebar *tb);
++
++bool
++sc_titlebar_toggle_topmost(struct sc_titlebar *tb, SDL_Window *window);
++
++void
++sc_titlebar_set_audio_on_pc(struct sc_titlebar *tb, bool on_pc);
++
++void
++sc_titlebar_drag_window(struct sc_titlebar *tb);
++
++#ifdef _WIN32
++void
++sc_titlebar_win32_update_state(struct sc_titlebar *tb);
++#endif
++
++#endif
